@@ -15,6 +15,8 @@ import {
   computeForestEdgeDistanceM,
   estimateTemperatureAndMoisture,
   FOREST_TYPE_NONE,
+  FOREST_TYPE_REDWOOD_BASIN,
+  FOREST_TYPE_SUNNY_GLADE,
   type ForestTypeCode,
 } from './biomeEcology';
 
@@ -46,6 +48,7 @@ export type GroundFloraKind =
   | 'fern'
   | 'grass'
   | 'tallGrass'
+  | 'wildflower'
   | 'mushroom'
   | 'fallenLog';
 
@@ -686,20 +689,106 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
       const wz = minZ + (gz + 0.14 + jz * 0.72) * step;
 
       const sample = sampleAt(wx, wz);
-      if (!sample || sample.species === SPECIES_NONE) continue;
+      if (!sample) continue;
+      const isGladeClearing = sample.forestType === FOREST_TYPE_SUNNY_GLADE;
+      const isRedwoodFloor = sample.forestType === FOREST_TYPE_REDWOOD_BASIN;
+      if (sample.species === SPECIES_NONE && !isGladeClearing && !isRedwoodFloor) continue;
 
       const keepRoll = hash2D(hx, hz, seedBase + 7);
       const dTarget = band === 'near' ? sample.density : Math.min(1, sample.density * 1.15);
       // Steeper power curve makes sparse forest edges genuinely open (few trees) while
       // deep cores (d >= 0.85) stay thick and immersive.
-      const prob = clamp(Math.pow(dTarget, 1.38) * (band === 'near' ? 0.96 : 0.94), 0, 0.98);
-      if (keepRoll > prob) {
+      const prob = sample.species === SPECIES_NONE
+        ? 0
+        : clamp(Math.pow(dTarget, 1.38) * (band === 'near' ? 0.96 : 0.94), 0, 0.98);
+      if (sample.species === SPECIES_NONE || keepRoll > prob) {
         // Near band spawns richer ground vegetation: denser inside forests, meadow grass/bushes outside
         if (band === 'near' && out.length < maxInstances) {
           const groundRoll = hash2D(hx, hz, seedBase + 17);
           const varS = hash2D(hx, hz, seedBase + 23);
           const varT = hash2D(hx, hz, seedBase + 29);
+          const inGlade = isGladeClearing;
           const inForest = sample.density > 0.22;
+
+          if (isRedwoodFloor) {
+            // Walkable redwood floor alternates bare cinnamon needle dirt with lush bright green fern & shrub patches
+            const patchNoise =
+              Math.sin(wx * 0.085 + Math.sin(wz * 0.068)) * Math.cos(wz * 0.079) * 0.5 + 0.5;
+            if (patchNoise > 0.44 && groundRoll < clamp((patchNoise - 0.30) * 1.25 * densityScale, 0.14, 0.72)) {
+              let gk: GroundFloraKind = 'fern';
+              let h = 0.85 + varS * 0.72;
+              let w = 1.25 + varS * 0.95;
+              if (varT > 0.36) {
+                gk = 'fern';
+                h = 0.90 + varS * 0.78;
+                w = 1.35 + varS * 1.05;
+              } else if (varT > 0.18) {
+                gk = 'bush';
+                h = 0.95 + varS * 0.85;
+                w = 1.45 + varS * 1.05;
+              } else if (varT > 0.08) {
+                gk = 'grass';
+                h = 0.52 + varS * 0.42;
+                w = 0.95 + varS * 0.65;
+              } else {
+                gk = 'mushroom';
+                h = 0.32 + varS * 0.26;
+                w = 0.58 + varS * 0.42;
+              }
+              out.push({
+                wx,
+                wz,
+                species: sample.species,
+                heightM: h,
+                widthM: w,
+                trunkRadiusM: 0,
+                yaw: varS * Math.PI * 2,
+                isUndergrowth: true,
+                groundKind: gk,
+              });
+            }
+            continue;
+          }
+
+          if (inGlade) {
+            // Sunny Glade: wide sunlit wildflower meadow with gentle grass clumps and rare low perimeter shrubs
+            const gladeProb = clamp((0.56 + sample.shrubDensity * 0.26) * clamp(densityScale, 0.35, 1.5), 0.35, 0.88);
+            if (groundRoll < gladeProb) {
+              let gk: GroundFloraKind = 'wildflower';
+              let h = 0.42 + varS * 0.34;
+              let w = 0.78 + varS * 0.56;
+              if (varT > 0.50) {
+                gk = 'wildflower';
+                h = 0.46 + varS * 0.38;
+                w = 0.88 + varS * 0.62;
+              } else if (varT > 0.22) {
+                gk = 'grass';
+                h = 0.44 + varS * 0.42;
+                w = 0.86 + varS * 0.68;
+              } else if (varT > 0.06) {
+                gk = 'tallGrass';
+                h = 0.66 + varS * 0.52;
+                w = 1.02 + varS * 0.76;
+              } else {
+                gk = 'bush';
+                h = 0.92 + varS * 0.75;
+                w = 1.4 + varS * 1.1;
+              }
+              out.push({
+                wx,
+                wz,
+                species: sample.species,
+                heightM: h,
+                widthM: w,
+                trunkRadiusM: 0,
+                yaw: varS * Math.PI * 2,
+                isUndergrowth: true,
+                groundKind: gk,
+              });
+            }
+            continue;
+          }
+
           const groundProb = clamp(
             (sample.shrubDensity * 0.52 + sample.density * 0.26) * clamp(densityScale, 0.25, 1.5),
             0.0,

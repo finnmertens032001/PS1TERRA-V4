@@ -25,6 +25,11 @@ export interface PsxSharedUniforms {
   uWaterSurfaceY: THREE.IUniform<number>;
   uUnderwaterTime: THREE.IUniform<number>;
   uUnderwaterNight: THREE.IUniform<number>;
+  uGladeGolden: THREE.IUniform<number>;
+  uGladeCount: THREE.IUniform<number>;
+  uGladeCenters: THREE.IUniform<THREE.Vector4[]>;
+  uRedwoodCount: THREE.IUniform<number>;
+  uRedwoodCenters: THREE.IUniform<THREE.Vector4[]>;
 }
 
 export function createPsxSharedUniforms(
@@ -56,6 +61,25 @@ export function createPsxSharedUniforms(
     uWaterSurfaceY: { value: 0 },
     uUnderwaterTime: { value: 0 },
     uUnderwaterNight: { value: 0 },
+    uGladeGolden: { value: 0 },
+    uGladeCount: { value: 0 },
+    uGladeCenters: {
+      value: [
+        new THREE.Vector4(0, 0, 1, 0),
+        new THREE.Vector4(0, 0, 1, 0),
+        new THREE.Vector4(0, 0, 1, 0),
+        new THREE.Vector4(0, 0, 1, 0),
+      ],
+    },
+    uRedwoodCount: { value: 0 },
+    uRedwoodCenters: {
+      value: [
+        new THREE.Vector4(0, 0, 1, 0),
+        new THREE.Vector4(0, 0, 1, 0),
+        new THREE.Vector4(0, 0, 1, 0),
+        new THREE.Vector4(0, 0, 1, 0),
+      ],
+    },
   };
 }
 

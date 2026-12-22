@@ -27,7 +27,7 @@ export function createTerrainMaterial(
 
   const hasForest = Boolean(forestDensityMap && forestCanopyMap && forestFloorMap);
   mat.customProgramCacheKey = () =>
-    hasForest ? 'psx-terrain-v4-forest-canopy' : 'psx-terrain-v3-cloudshadow';
+    hasForest ? 'psx-terrain-v7-forest-redwood4' : 'psx-terrain-v6-redwood4';
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uGrimeMap = { value: grimeMap };
@@ -44,6 +44,11 @@ export function createTerrainMaterial(
     shader.uniforms.uTreeLineM = shared.uTreeLineM;
     shader.uniforms.uBaseElevation = shared.uBaseElevation;
     shader.uniforms.uForestMidRadiusM = shared.uForestMidRadiusM;
+    shader.uniforms.uGladeGolden = shared.uGladeGolden;
+    shader.uniforms.uGladeCount = shared.uGladeCount;
+    shader.uniforms.uGladeCenters = shared.uGladeCenters;
+    shader.uniforms.uRedwoodCount = shared.uRedwoodCount;
+    shader.uniforms.uRedwoodCenters = shared.uRedwoodCenters;
     if (hasForest) {
       shader.uniforms.uForestDensityMap = { value: forestDensityMap };
       shader.uniforms.uForestCanopyMap = { value: forestCanopyMap };
@@ -90,6 +95,11 @@ export function createTerrainMaterial(
         uniform float uTreeLineM;
         uniform float uBaseElevation;
         uniform float uForestMidRadiusM;
+        uniform float uGladeGolden;
+        uniform float uGladeCount;
+        uniform vec4 uGladeCenters[4];
+        uniform float uRedwoodCount;
+        uniform vec4 uRedwoodCenters[4];
         ${hasForest ? 'uniform sampler2D uForestDensityMap;\nuniform sampler2D uForestCanopyMap;\nuniform sampler2D uForestFloorMap;' : ''}
         varying vec3 vTerrainWorldPos;
         varying vec3 vTerrainWorldNormal;
@@ -169,6 +179,41 @@ export function createTerrainMaterial(
             float cThresh = mix(0.76, 0.24, clamp(uCloudCoverage, 0.0, 1.0));
             float cMask = smoothstep(cThresh, cThresh + 0.22, cDen);
             sampledDiffuseColor.rgb *= mix(1.0, 0.80, cMask);
+          }
+
+          if (uGladeGolden > 0.005 && uGladeCount > 0.5 && cliffMask < 0.35) {
+            float gClear = 0.0;
+            float gRim = 0.0;
+            for (int gi = 0; gi < 4; gi++) {
+              vec4 g = uGladeCenters[gi];
+              if (g.w < 0.5) continue;
+              float nd = length(vTerrainWorldPos.xz - g.xy) / max(12.0, g.z);
+              gClear = max(gClear, 1.0 - smoothstep(0.60, 1.08, nd));
+              gRim = max(gRim, smoothstep(0.62, 0.94, nd) * (1.0 - smoothstep(1.06, 1.46, nd)));
+            }
+            if (gClear > 0.01 || gRim > 0.01) {
+              float mPatch = sin(vTerrainWorldPos.x * 0.075) * cos(vTerrainWorldPos.z * 0.071) * 0.5 + 0.5;
+              vec3 gladeGrass = mix(vec3(0.46, 0.66, 0.16), vec3(0.76, 0.78, 0.22), mPatch);
+              vec3 warmLeafBed = vec3(0.68, 0.42, 0.14);
+              sampledDiffuseColor.rgb = mix(sampledDiffuseColor.rgb, gladeGrass, gClear * uGladeGolden * 0.72);
+              sampledDiffuseColor.rgb = mix(sampledDiffuseColor.rgb, warmLeafBed, gRim * uGladeGolden * 0.44);
+            }
+          }
+
+          if (uRedwoodCount > 0.5 && cliffMask < 0.35) {
+            float rwFloor = 0.0;
+            for (int ri = 0; ri < 4; ri++) {
+              vec4 rw = uRedwoodCenters[ri];
+              if (rw.w < 0.5) continue;
+              float nd = length(vTerrainWorldPos.xz - rw.xy) / max(18.0, rw.z);
+              rwFloor = max(rwFloor, 1.0 - smoothstep(0.72, 1.18, nd));
+            }
+            if (rwFloor > 0.01) {
+              float fernPatch = sin(vTerrainWorldPos.x * 0.068) * cos(vTerrainWorldPos.z * 0.062) * 0.5 + 0.5;
+              float mossMask = smoothstep(0.46, 0.78, fernPatch);
+              vec3 rwCol = mix(vec3(0.44, 0.26, 0.14), vec3(0.24, 0.46, 0.15), mossMask * 0.68);
+              sampledDiffuseColor.rgb = mix(sampledDiffuseColor.rgb, rwCol, rwFloor * 0.80);
+            }
           }
 
           diffuseColor *= sampledDiffuseColor;

@@ -28,7 +28,8 @@ export type HotkeyName =
   | 'pause'
   | 'tuning'
   | 'mute'
-  | 'naturalize';
+  | 'naturalize'
+  | 'biomes';
 
 export class PlayerControls {
   private readonly domElement: HTMLElement;
@@ -142,6 +143,9 @@ export class PlayerControls {
           break;
         case 'KeyG':
           if (!e.repeat) this.emit('naturalize');
+          break;
+        case 'KeyB':
+          if (!e.repeat) this.emit('biomes');
           break;
       }
     };

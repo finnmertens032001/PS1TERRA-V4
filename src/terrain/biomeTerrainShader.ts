@@ -27,7 +27,7 @@ export function createBiomeTerrainMaterial(
     flatShading: false,
   });
 
-  mat.customProgramCacheKey = () => 'psx-biome-terrain-v2';
+  mat.customProgramCacheKey = () => 'psx-biome-terrain-v5-redwood4';
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uBiomeMap = { value: biomeTex };
     shader.uniforms.uBiomeTexSize = { value: biomeTexSize };
@@ -61,6 +61,11 @@ export function createBiomeTerrainMaterial(
     shader.uniforms.uWaterSurfaceY = shared.uWaterSurfaceY;
     shader.uniforms.uUnderwaterTime = shared.uUnderwaterTime;
     shader.uniforms.uUnderwaterNight = shared.uUnderwaterNight;
+    shader.uniforms.uGladeGolden = shared.uGladeGolden;
+    shader.uniforms.uGladeCount = shared.uGladeCount;
+    shader.uniforms.uGladeCenters = shared.uGladeCenters;
+    shader.uniforms.uRedwoodCount = shared.uRedwoodCount;
+    shader.uniforms.uRedwoodCenters = shared.uRedwoodCenters;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -117,6 +122,11 @@ export function createBiomeTerrainMaterial(
         uniform float uWaterSurfaceY;
         uniform float uUnderwaterTime;
         uniform float uUnderwaterNight;
+        uniform float uGladeGolden;
+        uniform float uGladeCount;
+        uniform vec4 uGladeCenters[4];
+        uniform float uRedwoodCount;
+        uniform vec4 uRedwoodCenters[4];
         varying vec3 vBiomeWorldPos;
         varying vec3 vBiomeWorldNormal;
 
@@ -276,6 +286,51 @@ export function createBiomeTerrainMaterial(
             float slopeFade = smoothstep(0.15, 0.72, max(0.0, vBiomeWorldNormal.y));
             float dayMult = mix(1.0, 0.18, clamp(uUnderwaterNight, 0.0, 1.0));
             col += vec3(0.24, 0.52, 0.50) * caustic * depthFade * slopeFade * dayMult * 0.95;
+          }
+        }
+
+        // Sunny Glade Golden Hour transformation (strictly dormant outside Golden Hour)
+        if (uGladeGolden > 0.005 && uGladeCount > 0.5 && bW < 0.35 && cliffMask < 0.35) {
+          float gClear = 0.0;
+          float gRim = 0.0;
+          for (int gi = 0; gi < 4; gi++) {
+            vec4 g = uGladeCenters[gi];
+            if (g.w < 0.5) continue;
+            float nd = length(vBiomeWorldPos.xz - g.xy) / max(12.0, g.z);
+            gClear = max(gClear, 1.0 - smoothstep(0.60, 1.08, nd));
+            float rimA = smoothstep(0.62, 0.94, nd);
+            float rimB = 1.0 - smoothstep(1.06, 1.46, nd);
+            gRim = max(gRim, rimA * rimB);
+          }
+          if (gClear > 0.01 || gRim > 0.01) {
+            float mPatch = sin(vBiomeWorldPos.x * 0.075 + cos(vBiomeWorldPos.z * 0.068)) * cos(vBiomeWorldPos.z * 0.071) * 0.5 + 0.5;
+            vec3 brightEmerald = vec3(0.46, 0.66, 0.16);
+            vec3 sunlitChartreuse = vec3(0.76, 0.78, 0.22);
+            vec3 gladeGrass = mix(brightEmerald, sunlitChartreuse, mPatch) * (0.85 + grimeFine.g * 0.35);
+            vec3 warmLeafBed = vec3(0.68, 0.42, 0.14) * (0.82 + grime.r * 0.42);
+            float maskClear = gClear * uGladeGolden * (1.0 - bW) * (1.0 - cliffMask);
+            float maskRim = gRim * uGladeGolden * (1.0 - bW) * (1.0 - cliffMask);
+            col = mix(col, gladeGrass, maskClear * 0.78);
+            col = mix(col, warmLeafBed, maskRim * 0.48);
+          }
+        }
+
+        // Ancient Redwood Basin floor: warm cinnamon needle dirt alternating with lush green fern moss (all day)
+        if (uRedwoodCount > 0.5 && bW < 0.35 && cliffMask < 0.35) {
+          float rwFloor = 0.0;
+          for (int ri = 0; ri < 4; ri++) {
+            vec4 rw = uRedwoodCenters[ri];
+            if (rw.w < 0.5) continue;
+            float nd = length(vBiomeWorldPos.xz - rw.xy) / max(18.0, rw.z);
+            rwFloor = max(rwFloor, 1.0 - smoothstep(0.72, 1.18, nd));
+          }
+          if (rwFloor > 0.01) {
+            float fernPatch = sin(vBiomeWorldPos.x * 0.068 + sin(vBiomeWorldPos.z * 0.055)) * cos(vBiomeWorldPos.z * 0.062) * 0.5 + 0.5;
+            float mossMask = smoothstep(0.46, 0.78, fernPatch);
+            vec3 needleDirt = vec3(0.44, 0.26, 0.14) * (0.80 + grime.r * 0.42);
+            vec3 fernMoss = vec3(0.24, 0.46, 0.15) * (0.82 + grimeFine.g * 0.38);
+            vec3 rwCol = mix(needleDirt, fernMoss, mossMask * 0.68);
+            col = mix(col, rwCol, rwFloor * (1.0 - bW) * (1.0 - cliffMask) * 0.84);
           }
         }
 

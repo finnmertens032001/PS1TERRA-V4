@@ -17,6 +17,8 @@ export class AmbienceAudio {
   private windFilter: BiquadFilterNode | null = null;
   private waterGain: GainNode | null = null;
   private underwaterGain: GainNode | null = null;
+  private gladePadGain: GainNode | null = null;
+  private redwoodPadGain: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private enabled = true;
   private volume = 0.45;
@@ -103,6 +105,44 @@ export class AmbienceAudio {
       uwSrc.start();
       this.underwaterGain = uwGain;
 
+      // Meditative warm harmonic pad (strictly faded in inside Sunny Glade at Golden Hour)
+      const gladePadGain = ctx.createGain();
+      gladePadGain.gain.value = 0;
+      const padFilter = ctx.createBiquadFilter();
+      padFilter.type = 'lowpass';
+      padFilter.frequency.value = 620;
+      padFilter.connect(gladePadGain).connect(envFilter);
+      const freqs = [174.61, 261.63, 329.63]; // Soft F major calm open chord
+      for (const f of freqs) {
+        const osc = ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.value = f;
+        const og = ctx.createGain();
+        og.gain.value = f === 174.61 ? 0.38 : 0.22;
+        osc.connect(og).connect(padFilter);
+        osc.start();
+      }
+      this.gladePadGain = gladePadGain;
+
+      // Quiet, awe-inspiring low wooden-cathedral resonance inside Ancient Redwood Basin
+      const redwoodPadGain = ctx.createGain();
+      redwoodPadGain.gain.value = 0;
+      const rwFilter = ctx.createBiquadFilter();
+      rwFilter.type = 'lowpass';
+      rwFilter.frequency.value = 280;
+      rwFilter.connect(redwoodPadGain).connect(envFilter);
+      const rwFreqs = [65.41, 98.0, 130.81]; // Deep calm C2/G2/C3 sanctuary hum
+      for (const f of rwFreqs) {
+        const osc = ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.value = f;
+        const og = ctx.createGain();
+        og.gain.value = f === 65.41 ? 0.44 : 0.20;
+        osc.connect(og).connect(rwFilter);
+        osc.start();
+      }
+      this.redwoodPadGain = redwoodPadGain;
+
       this.unlocked = true;
     } catch {
       // Ignore blocked audio contexts gracefully
@@ -137,14 +177,32 @@ export class AmbienceAudio {
     }
   }
 
-  update(dt: number, windSpeed: number, nightFactor: number, waterDistM: number): void {
+  update(
+    dt: number,
+    windSpeed: number,
+    nightFactor: number,
+    waterDistM: number,
+    gladeAura = 0,
+    redwoodAura = 0,
+  ): void {
     if (!this.unlocked || !this.ctx || !this.enabled || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
+    const calm = Math.max(0, Math.min(1, gladeAura));
+    const rw = Math.max(0, Math.min(1, redwoodAura));
 
     if (this.windGain && this.windFilter) {
-      const wg = Math.min(0.24, 0.04 + windSpeed * 0.07);
-      this.windGain.gain.setTargetAtTime(wg, now, 0.2);
-      this.windFilter.frequency.setTargetAtTime(240 + windSpeed * 210, now, 0.25);
+      const calmWind = windSpeed * (1 - calm * 0.58) * (1 - rw * 0.48);
+      const wg = Math.min(0.24, 0.04 + calmWind * 0.07);
+      this.windGain.gain.setTargetAtTime(wg, now, 0.28);
+      this.windFilter.frequency.setTargetAtTime(240 + calmWind * 210, now, 0.3);
+    }
+
+    if (this.gladePadGain) {
+      this.gladePadGain.gain.setTargetAtTime(calm * (1 - nightFactor) * 0.042, now, 0.6);
+    }
+
+    if (this.redwoodPadGain) {
+      this.redwoodPadGain.gain.setTargetAtTime(rw * 0.032, now, 0.7);
     }
 
     if (this.waterGain) {
@@ -152,11 +210,11 @@ export class AmbienceAudio {
       this.waterGain.gain.setTargetAtTime(near * near * 0.22, now, 0.2);
     }
 
-    // Occasional birdsong during daylight
+    // Occasional birdsong during daylight (slightly warmer & livelier inside Sunny Glade at Golden Hour)
     if (nightFactor < 0.35) {
-      this.birdTimer -= dt;
+      this.birdTimer -= dt * (1 + calm * 0.65);
       if (this.birdTimer <= 0) {
-        this.birdTimer = 2.6 + Math.random() * 5.2;
+        this.birdTimer = (calm > 0.3 ? 1.8 : 2.6) + Math.random() * (calm > 0.3 ? 3.2 : 5.2);
         this.playBirdChirp();
       }
     }

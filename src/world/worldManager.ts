@@ -15,6 +15,7 @@ import type { PropTextureSet } from '../textures/props';
 import type { SkyTextureSet } from '../textures/sky';
 import type { WallTextureSet } from '../textures/walls';
 import type { WaterTextureSet } from '../textures/water';
+import { clamp } from '../core/math';
 import { BlobShadowSystem, type BlobCaster } from './blobShadows';
 import { computeCelestialState, type CelestialState } from './celestial';
 import { samplePaletteByElevation } from './dayPalette';
@@ -23,8 +24,12 @@ import { BirdFlock } from './life/birds';
 import { MorningMist } from './life/mist';
 import { AmbientParticles } from './life/particles';
 import { SkySystem } from './sky';
+import { sampleRedwoodBasinBlend, type RedwoodBasinSite } from './redwoodBasin';
+import { RedwoodBasinFx } from './redwoodBasinFx';
+import { computeGoldenHourFactor, sampleSunnyGladeBlend, type SunnyGladeSite } from './sunnyGlade';
+import { SunnyGladeFx } from './sunnyGladeFx';
 import { GameClock, type ClockState } from './timeOfDay';
-import { VegetationSystem, type VegetationCounts } from './vegetation';
+import { VegetationSystem, type TrunkCollider, type VegetationCounts } from './vegetation';
 import { WeatherSystem, type WeatherState } from './weather';
 
 export interface WorldTextures {
@@ -45,6 +50,11 @@ export interface WorldFrameState {
   waterDistM: number;
   forestCover: number;
   vegetationCounts: VegetationCounts;
+  goldenHourFactor: number;
+  gladeAura: number;
+  activeGladeId: number;
+  redwoodAura: number;
+  activeRedwoodId: number;
 }
 
 export class WorldManager {
@@ -56,6 +66,8 @@ export class WorldManager {
   private readonly birds: BirdFlock;
   private readonly particles: AmbientParticles;
   private readonly mist: MorningMist;
+  private readonly sunnyGladeFx: SunnyGladeFx;
+  private readonly redwoodBasinFx: RedwoodBasinFx;
   private readonly chunkManager: ChunkManager;
   private readonly sampler: HeightSampler;
   private readonly cfg: AppConfig;
@@ -80,6 +92,8 @@ export class WorldManager {
     this.birds = new BirdFlock(scene, cfg.MAX_BIRDS);
     this.particles = new AmbientParticles(scene, cfg.MAX_PARTICLES);
     this.mist = new MorningMist(scene);
+    this.sunnyGladeFx = new SunnyGladeFx(scene, sampler);
+    this.redwoodBasinFx = new RedwoodBasinFx(scene, sampler);
 
     this.chunkManager.onChunkDisposed((key) => {
       this.vegetation.removeChunk(key);
@@ -95,8 +109,31 @@ export class WorldManager {
     this.mist.update(0, false, 90, 12, 0, [], this.weather.getState());
   }
 
+  setSunnyGlades(sites: ReadonlyArray<SunnyGladeSite>): void {
+    this.vegetation.setSunnyGlades(sites);
+  }
+
+  getSunnyGlades(): ReadonlyArray<SunnyGladeSite> {
+    return this.vegetation.getSunnyGlades();
+  }
+
+  setRedwoodBasins(sites: ReadonlyArray<RedwoodBasinSite>): void {
+    this.vegetation.setRedwoodBasins(sites);
+    this.redwoodBasinFx.setBasins(sites);
+  }
+
+  getRedwoodBasins(): ReadonlyArray<RedwoodBasinSite> {
+    return this.redwoodBasinFx.getBasins();
+  }
+
+  collectRedwoodTrunks(px: number, pz: number, radiusM: number, out: TrunkCollider[]): void {
+    this.redwoodBasinFx.collectNearbyTrunks(px, pz, radiusM, out);
+  }
+
   resetForOrigin(): void {
     this.vegetation.clear();
+    this.vegetation.setSunnyGlades([]);
+    this.setRedwoodBasins([]);
   }
 
   applyForestConfig(): void {
@@ -202,7 +239,50 @@ export class WorldManager {
       : null;
     const forestCover = fSample ? fSample.density : 0;
     const vegetationCounts = this.vegetation.getCounts();
-    return { clock, celestial: cel, palette: pal, weather, blobCount, waterDistM, forestCover, vegetationCounts };
+
+    const goldenHourFactor = computeGoldenHourFactor(cel.sunElevationDeg);
+    this.vegetation.setGladeGoldenFactor(goldenHourFactor);
+    const glades = this.vegetation.getSunnyGlades();
+    const gladeSample = isTerrain
+      ? sampleSunnyGladeBlend(cameraPos.x, cameraPos.z, glades)
+      : { clearing: 0, rim: 0, aura: 0, site: null };
+    const gladeAura = clamp(gladeSample.aura * goldenHourFactor, 0, 1);
+    this.sunnyGladeFx.update(
+      elapsed,
+      goldenHourFactor,
+      cameraPos,
+      this.sky.getSunDirection(),
+      glades,
+      isTerrain,
+    );
+
+    const redwoods = this.redwoodBasinFx.getBasins();
+    const rwSample = isTerrain
+      ? sampleRedwoodBasinBlend(cameraPos.x, cameraPos.z, redwoods)
+      : { floor: 0, rim: 0, aura: 0, site: null };
+    this.redwoodBasinFx.update(
+      elapsed,
+      cel.sunElevationDeg,
+      cameraPos,
+      this.sky.getSunDirection(),
+      isTerrain,
+    );
+
+    return {
+      clock,
+      celestial: cel,
+      palette: pal,
+      weather,
+      blobCount,
+      waterDistM,
+      forestCover,
+      vegetationCounts,
+      goldenHourFactor,
+      gladeAura,
+      activeGladeId: gladeSample.site?.id ?? -1,
+      redwoodAura: rwSample.aura,
+      activeRedwoodId: rwSample.site?.id ?? -1,
+    };
   }
 
   dispose(): void {
@@ -212,5 +292,7 @@ export class WorldManager {
     this.birds.dispose();
     this.particles.dispose();
     this.mist.dispose();
+    this.sunnyGladeFx.dispose();
+    this.redwoodBasinFx.dispose();
   }
 }

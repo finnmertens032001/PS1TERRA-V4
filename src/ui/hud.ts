@@ -28,6 +28,7 @@ export interface HudCallbacks {
   onAudioToggle: () => void;
   onAudioVolume: (vol: number) => void;
   onToggleNaturalize: () => void;
+  onToggleBiomes?: () => void;
   onReturnToMenu?: () => void;
 }
 
@@ -155,7 +156,7 @@ export class HudOverlay {
 
     this.lockHint = document.createElement('div');
     this.lockHint.className = 'border border-[#474236] bg-[#14120e]/85 px-2.5 py-0.5 text-[10px] text-[#aba28d]';
-    this.lockHint.textContent = 'Click viewport to look · WASD move · Shift run · F fly · [ ] time · P pause · ` tune';
+    this.lockHint.textContent = 'Click viewport to look · WASD move · Shift run · F fly · B biomes · [ ] time · P pause · ` tune';
     bottomWrap.appendChild(this.lockHint);
 
     this.collapseBtn = this.makeBtn('▾ Hide Controls [H]', 'Toggle control bar', () => this.setCollapsed(!this.collapsed));
@@ -175,13 +176,26 @@ export class HudOverlay {
     this.audioBtn = this.makeBtn('Snd: ON [N]', 'Mute or unmute ambient audio', cb.onAudioToggle);
     this.debugBtn = this.makeBtn('Tiles [T]', 'Toggle elevation and imagery tile inspector', cb.onToggleDebug);
     const tuneBtn = this.makeBtn('Tune [`]', 'Toggle live tuning panel', cb.onToggleTuning);
+    const biomeBtn = cb.onToggleBiomes
+      ? this.makeBtn('Biomes [B]', 'Open biome teleport menu', cb.onToggleBiomes)
+      : null;
+    if (biomeBtn) {
+      biomeBtn.className += ' border-[#7c6138] bg-[#241c12] text-[#e8be78] hover:bg-[#342819]';
+    }
     this.qualityBtn = this.makeBtn('Auto-Q: ON', 'Toggle automatic FPS quality fallback', cb.onToggleAutoQuality);
     const resetQBtn = this.makeBtn('Reset Q', 'Reset quality fallback', cb.onResetQuality);
     const fpsBtn = this.makeBtn('FPS [O]', 'Toggle FPS readout', cb.onToggleFps);
-    btnRow.append(
-      this.modeBtn, this.snapBtn, this.shadowBtn, this.natBtn,
-      this.bobBtn, this.audioBtn, this.debugBtn, tuneBtn, this.qualityBtn, resetQBtn, fpsBtn,
-    );
+    if (biomeBtn) {
+      btnRow.append(
+        this.modeBtn, this.snapBtn, this.shadowBtn, this.natBtn,
+        this.bobBtn, this.audioBtn, this.debugBtn, tuneBtn, biomeBtn, this.qualityBtn, resetQBtn, fpsBtn,
+      );
+    } else {
+      btnRow.append(
+        this.modeBtn, this.snapBtn, this.shadowBtn, this.natBtn,
+        this.bobBtn, this.audioBtn, this.debugBtn, tuneBtn, this.qualityBtn, resetQBtn, fpsBtn,
+      );
+    }
 
     const sliderRow = document.createElement('div');
     sliderRow.className = 'flex flex-wrap items-center justify-center gap-3 border-t border-[#3b362b] pt-1 text-[10px] text-[#c7bfa8]';

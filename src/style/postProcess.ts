@@ -34,6 +34,7 @@ uniform float uUnderwaterDepth;
 uniform float uUnderwaterNight;
 uniform float uUnderwaterWobble;
 uniform float uUnderwaterAbsorbDepth;
+uniform float uGladeAura;
 varying vec2 vUv;
 
 float bayer4(vec2 p) {
@@ -94,7 +95,17 @@ void main() {
 
   // Restore lively warmth & color separation without losing earthy feel
   float lum = dot(col, vec3(0.299, 0.587, 0.114));
-  col = clamp(mix(vec3(lum), col, uSaturation), 0.0, 1.0);
+  float effSat = uSaturation * (1.0 + uGladeAura * 0.24);
+  col = clamp(mix(vec3(lum), col, effSat), 0.0, 1.0);
+
+  // Sunny Glade Golden Hour nostalgic glow (strictly dormant outside glade or outside Golden Hour)
+  if (uGladeAura > 0.005) {
+    vec3 warmGold = vec3(1.04, 0.96, 0.80);
+    col = clamp(col * mix(vec3(1.0), warmGold, uGladeAura * 0.42), 0.0, 1.0);
+    // Soft nostalgic sun-bloom lift on bright sunlit highlights
+    float hi = smoothstep(0.55, 1.0, lum);
+    col = clamp(col + vec3(0.11, 0.09, 0.03) * hi * uGladeAura, 0.0, 1.0);
+  }
 
   // Subtle film noise (capped <= 3%)
   col += grainHash(px, floor(uTime * 16.0)) * uGrainStrength;
@@ -132,6 +143,7 @@ export class PostProcessPass {
         uUnderwaterNight: { value: 0 },
         uUnderwaterWobble: { value: cfg.UNDERWATER_WOBBLE_STRENGTH },
         uUnderwaterAbsorbDepth: { value: cfg.UNDERWATER_ABSORPTION_DEPTH_M },
+        uGladeAura: { value: 0 },
       },
       vertexShader: VERT,
       fragmentShader: FRAG,
@@ -165,6 +177,10 @@ export class PostProcessPass {
     this.material.uniforms.uUnderwaterNight.value = u > 0 ? Math.max(0, Math.min(1, nightFactor)) : 0;
     this.material.uniforms.uUnderwaterWobble.value = cfg.UNDERWATER_WOBBLE_STRENGTH;
     this.material.uniforms.uUnderwaterAbsorbDepth.value = cfg.UNDERWATER_ABSORPTION_DEPTH_M;
+  }
+
+  setGladeAura(aura01: number): void {
+    this.material.uniforms.uGladeAura.value = Math.max(0, Math.min(1, aura01));
   }
 
   setTime(t: number): void {

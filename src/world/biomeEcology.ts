@@ -27,6 +27,8 @@ export const FOREST_TYPE_MIXED = 3;
 export const FOREST_TYPE_BROADLEAF = 4;
 export const FOREST_TYPE_ALPINE = 5;
 export const FOREST_TYPE_RIPARIAN = 6;
+export const FOREST_TYPE_SUNNY_GLADE = 7;
+export const FOREST_TYPE_REDWOOD_BASIN = 8;
 
 export type ForestTypeCode =
   | typeof FOREST_TYPE_NONE
@@ -35,7 +37,9 @@ export type ForestTypeCode =
   | typeof FOREST_TYPE_MIXED
   | typeof FOREST_TYPE_BROADLEAF
   | typeof FOREST_TYPE_ALPINE
-  | typeof FOREST_TYPE_RIPARIAN;
+  | typeof FOREST_TYPE_RIPARIAN
+  | typeof FOREST_TYPE_SUNNY_GLADE
+  | typeof FOREST_TYPE_REDWOOD_BASIN;
 
 export interface ForestTypeMeta {
   code: ForestTypeCode;
@@ -98,6 +102,20 @@ export const FOREST_TYPE_META: Record<ForestTypeCode, ForestTypeMeta> = {
     edgeRgb: [124, 150, 100],
     coreRgb: [58, 92, 50],
   },
+  [FOREST_TYPE_SUNNY_GLADE]: {
+    code: FOREST_TYPE_SUNNY_GLADE,
+    label: 'Sunny Glade',
+    rgb: [198, 212, 86],
+    edgeRgb: [148, 174, 72],
+    coreRgb: [224, 228, 108],
+  },
+  [FOREST_TYPE_REDWOOD_BASIN]: {
+    code: FOREST_TYPE_REDWOOD_BASIN,
+    label: 'Ancient Redwood Basin',
+    rgb: [132, 68, 38],
+    edgeRgb: [96, 82, 46],
+    coreRgb: [92, 42, 24],
+  },
 };
 
 export interface BiomeLegendItem {
@@ -110,6 +128,8 @@ export const BIOME_VIEW_LEGEND: readonly BiomeLegendItem[] = [
   { label: 'Beach / Shore', rgb: [198, 178, 126] },
   { label: 'Reeds / Mud', rgb: [118, 128, 74] },
   { label: 'Meadow / Clearing', rgb: [132, 154, 82] },
+  { label: 'Sunny Glade (Rare)', rgb: FOREST_TYPE_META[FOREST_TYPE_SUNNY_GLADE].rgb },
+  { label: 'Redwood Basin (Rare)', rgb: FOREST_TYPE_META[FOREST_TYPE_REDWOOD_BASIN].rgb },
   { label: 'Riparian Fringe', rgb: FOREST_TYPE_META[FOREST_TYPE_RIPARIAN].rgb },
   { label: 'Broadleaf', rgb: FOREST_TYPE_META[FOREST_TYPE_BROADLEAF].rgb },
   { label: 'Mixed Woods', rgb: FOREST_TYPE_META[FOREST_TYPE_MIXED].rgb },
@@ -363,7 +383,12 @@ export function getBiomeViewColor(
       Math.round(lerp(meta.rgb[2], meta.coreRgb[2], k)),
     ];
   }
-  if (biome === BIOME_GRASS) return [132, 154, 82];
+  if (biome === BIOME_GRASS) {
+    if (forestType === FOREST_TYPE_SUNNY_GLADE) {
+      return FOREST_TYPE_META[FOREST_TYPE_SUNNY_GLADE].rgb;
+    }
+    return [132, 154, 82];
+  }
   return [130, 146, 92];
 }
 

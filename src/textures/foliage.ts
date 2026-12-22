@@ -23,6 +23,7 @@ export interface FoliageTextureSet {
   fern: THREE.CanvasTexture;
   grassTuft: THREE.CanvasTexture;
   tallGrass: THREE.CanvasTexture;
+  wildflower: THREE.CanvasTexture;
   mushroom: THREE.CanvasTexture;
   shoreReed: THREE.CanvasTexture;
   sedge: THREE.CanvasTexture;
@@ -538,6 +539,79 @@ function buildTallGrassTexture(): THREE.CanvasTexture {
   return downscaleAlphaCut(hi, out, out);
 }
 
+function buildWildflowerTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  // Soft green grass stems backing the blossoms
+  for (let i = 0; i < 24; i++) {
+    const r1 = hash1D(i * 19, 3109);
+    const r2 = hash1D(i * 37, 3121);
+    const x0 = w * (0.10 + r1 * 0.80);
+    const lean = (r2 - 0.5) * w * 0.36;
+    const tipY = h * (0.28 + (1 - r2) * 0.34);
+    ctx.fillStyle = r1 > 0.72 ? 'rgb(98,128,46)' : r1 > 0.32 ? 'rgb(64,92,34)' : 'rgb(42,68,26)';
+    ctx.beginPath();
+    ctx.moveTo(x0 - 7, h);
+    ctx.quadraticCurveTo(x0 + lean * 0.4, h * 0.62, x0 + lean, tipY);
+    ctx.quadraticCurveTo(x0 + lean * 0.4 + 6, h * 0.64, x0 + 7, h);
+    ctx.closePath();
+    ctx.fill();
+  }
+  // Delicate white daisies, golden buttercups, and soft cream meadow flowers
+  const flowers = 12;
+  for (let i = 0; i < flowers; i++) {
+    const r1 = hash1D(i * 29, 3163);
+    const r2 = hash1D(i * 43, 3181);
+    const r3 = hash1D(i * 61, 3191);
+    const x0 = w * (0.14 + r1 * 0.72);
+    const fx = x0 + (r2 - 0.5) * 32;
+    const fy = h * (0.16 + r3 * 0.46);
+    // Thin flower stalk
+    ctx.strokeStyle = 'rgb(74,104,38)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(x0, h);
+    ctx.quadraticCurveTo((x0 + fx) * 0.5, (h + fy) * 0.5, fx, fy);
+    ctx.stroke();
+    // Petals (mostly crisp white daisies & warm yellow buttercups matching ref image 4)
+    const isYellow = r1 > 0.68;
+    const petalCol = isYellow ? 'rgb(240,206,74)' : r2 > 0.8 ? 'rgb(242,226,188)' : 'rgb(238,240,224)';
+    const petalR = 6 + r3 * 4;
+    const petals = isYellow ? 5 : 6;
+    ctx.fillStyle = petalCol;
+    for (let p = 0; p < petals; p++) {
+      const a = (p / petals) * Math.PI * 2 + r2;
+      ctx.beginPath();
+      ctx.ellipse(fx + Math.cos(a) * petalR, fy + Math.sin(a) * petalR * 0.82, petalR * 0.72, petalR * 0.46, a, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = isYellow ? 'rgb(198,136,28)' : 'rgb(228,184,52)';
+    ctx.beginPath();
+    ctx.arc(fx, fy, petalR * 0.48, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const { canvas, ctx: outCtx } = makeCanvas(out, out);
+  const src = hi.getContext('2d')!.getImageData(0, 0, w, h).data;
+  const img = outCtx.createImageData(out, out);
+  const dst = img.data;
+  for (let y = 0; y < out; y++) {
+    const sy = Math.min(h - 1, y * 4);
+    for (let x = 0; x < out; x++) {
+      const sx = Math.min(w - 1, x * 4);
+      const si = (sy * w + sx) * 4;
+      const di = (y * out + x) * 4;
+      dst[di] = src[si];
+      dst[di + 1] = src[si + 1];
+      dst[di + 2] = src[si + 2];
+      dst[di + 3] = src[si + 3] >= 128 ? 255 : 0;
+    }
+  }
+  outCtx.putImageData(img, 0, 0);
+  return makeNearestTexture(canvas, false, true);
+}
+
 function buildMushroomTexture(): THREE.CanvasTexture {
   const out = 48;
   const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
@@ -658,6 +732,7 @@ export function createFoliageTextures(): FoliageTextureSet {
   const fern = buildFernTexture();
   const grassTuft = buildGrassTuftTexture();
   const tallGrass = buildTallGrassTexture();
+  const wildflower = buildWildflowerTexture();
   const mushroom = buildMushroomTexture();
   const shoreReed = buildShoreReedTexture();
   const sedge = buildSedgeTexture();
@@ -677,6 +752,7 @@ export function createFoliageTextures(): FoliageTextureSet {
     fern,
     grassTuft,
     tallGrass,
+    wildflower,
     mushroom,
     shoreReed,
     sedge,
@@ -696,6 +772,7 @@ export function createFoliageTextures(): FoliageTextureSet {
       fern.dispose();
       grassTuft.dispose();
       tallGrass.dispose();
+      wildflower.dispose();
       mushroom.dispose();
       shoreReed.dispose();
       sedge.dispose();

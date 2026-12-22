@@ -24,11 +24,23 @@ import {
   SPECIES_CONIFER,
   SPECIES_DEAD_TREE,
   SPECIES_DWARF_PINE,
+  SPECIES_NONE,
   SPECIES_PINE,
   SPECIES_WILLOW,
   type ForestField,
   type ForestSample,
 } from './forestField';
+import { FOREST_TYPE_REDWOOD_BASIN, FOREST_TYPE_SUNNY_GLADE } from './biomeEcology';
+import {
+  computeRedwoodNormDist,
+  MAX_ACTIVE_REDWOOD_BASINS,
+  type RedwoodBasinSite,
+} from './redwoodBasin';
+import {
+  computeGladeNormDist,
+  MAX_ACTIVE_GLADES,
+  type SunnyGladeSite,
+} from './sunnyGlade';
 import type { WeatherState } from './weather';
 
 export interface TrunkCollider {
@@ -121,6 +133,7 @@ interface CachedCell {
   ferns: Float32Array;
   grass: Float32Array;
   tallGrass: Float32Array;
+  wildflowers: Float32Array;
   mushrooms: Float32Array;
   coniferClumps: Float32Array;
   broadClumps: Float32Array;
@@ -154,6 +167,9 @@ interface BandUniforms {
   uCameraPos: THREE.IUniform<THREE.Vector3>;
   uNearRadius: THREE.IUniform<number>;
   uMidRadius: THREE.IUniform<number>;
+  uGladeGolden: THREE.IUniform<number>;
+  uGladeCount: THREE.IUniform<number>;
+  uGladeCenters: THREE.IUniform<THREE.Vector4[]>;
 }
 
 function buildUnitCrossedCardGeometry(): THREE.BufferGeometry {
@@ -221,6 +237,9 @@ function makeFoliageBandMaterial(
     shader.uniforms.uCameraPos = u.uCameraPos;
     shader.uniforms.uNearRadius = u.uNearRadius;
     shader.uniforms.uMidRadius = u.uMidRadius;
+    shader.uniforms.uGladeGolden = u.uGladeGolden;
+    shader.uniforms.uGladeCount = u.uGladeCount;
+    shader.uniforms.uGladeCenters = u.uGladeCenters;
     shader.uniforms.uSwayAmp = { value: swayAmp };
 
     shader.vertexShader = shader.vertexShader
@@ -290,13 +309,30 @@ function makeFoliageBandMaterial(
         uniform vec3 uCameraPos;
         uniform float uNearRadius;
         uniform float uMidRadius;
+        uniform float uGladeGolden;
+        uniform float uGladeCount;
+        uniform vec4 uGladeCenters[${MAX_ACTIVE_GLADES}];
         varying vec3 vVegWorldPos;
         ${BAYER_GLSL}`,
       )
       .replace(
         '#include <alphatest_fragment>',
         `#include <alphatest_fragment>
-        ${fadeSnippet}`,
+        ${fadeSnippet}
+        if (uGladeGolden > 0.005 && uGladeCount > 0.5) {
+          float gWeight = 0.0;
+          for (int gi = 0; gi < ${MAX_ACTIVE_GLADES}; gi++) {
+            vec4 g = uGladeCenters[gi];
+            if (g.w < 0.5) continue;
+            float d = length(vVegWorldPos.xz - g.xy) / max(12.0, g.z * 1.25);
+            float w = 1.0 - smoothstep(0.65, 1.48, d);
+            gWeight = max(gWeight, w);
+          }
+          if (gWeight > 0.01) {
+            float gm = gWeight * uGladeGolden;
+            diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.36, 1.26, 0.78) + vec3(0.08, 0.07, 0.015), gm * ${isTrunk ? '0.45' : '0.72'});
+          }
+        }`,
       );
   };
   return mat;
@@ -340,7 +376,19 @@ export class VegetationSystem {
     uCameraPos: { value: new THREE.Vector3() },
     uNearRadius: { value: 150 },
     uMidRadius: { value: 700 },
+    uGladeGolden: { value: 0 },
+    uGladeCount: { value: 0 },
+    uGladeCenters: {
+      value: [
+        new THREE.Vector4(0, 0, 1, 0),
+        new THREE.Vector4(0, 0, 1, 0),
+        new THREE.Vector4(0, 0, 1, 0),
+        new THREE.Vector4(0, 0, 1, 0),
+      ],
+    },
   };
+  private sunnyGlades: SunnyGladeSite[] = [];
+  private redwoodBasins: RedwoodBasinSite[] = [];
 
   private readonly cardGeo: THREE.BufferGeometry;
   private readonly trunkGeo: THREE.CylinderGeometry;
@@ -358,6 +406,7 @@ export class VegetationSystem {
   private readonly fernMat: THREE.MeshLambertMaterial;
   private readonly grassMat: THREE.MeshLambertMaterial;
   private readonly tallGrassMat: THREE.MeshLambertMaterial;
+  private readonly wildflowerMat: THREE.MeshLambertMaterial;
   private readonly mushroomMat: THREE.MeshLambertMaterial;
   private readonly coniferClumpMat: THREE.MeshLambertMaterial;
   private readonly broadClumpMat: THREE.MeshLambertMaterial;
@@ -382,6 +431,7 @@ export class VegetationSystem {
   private nearFerns!: PooledBucket;
   private nearGrass!: PooledBucket;
   private nearTallGrass!: PooledBucket;
+  private nearWildflowers!: PooledBucket;
   private nearMushrooms!: PooledBucket;
   private midConiferClumps!: PooledBucket;
   private midBroadClumps!: PooledBucket;
@@ -428,6 +478,7 @@ export class VegetationSystem {
     this.fernMat = makeFoliageBandMaterial(foliage.fern, this.uniforms, 0.045, 'shrub');
     this.grassMat = makeFoliageBandMaterial(foliage.grassTuft, this.uniforms, 0.06, 'shrub');
     this.tallGrassMat = makeFoliageBandMaterial(foliage.tallGrass, this.uniforms, 0.07, 'shrub');
+    this.wildflowerMat = makeFoliageBandMaterial(foliage.wildflower, this.uniforms, 0.065, 'shrub');
     this.mushroomMat = makeFoliageBandMaterial(foliage.mushroom, this.uniforms, 0.0, 'shrub');
 
     this.coniferClumpMat = makeFoliageBandMaterial(foliage.coniferClump, this.uniforms, 0.015, 'mid');
@@ -484,6 +535,7 @@ export class VegetationSystem {
     this.disposeBucket(this.nearFerns);
     this.disposeBucket(this.nearGrass);
     this.disposeBucket(this.nearTallGrass);
+    this.disposeBucket(this.nearWildflowers);
     this.disposeBucket(this.nearMushrooms);
     this.disposeBucket(this.midConiferClumps);
     this.disposeBucket(this.midBroadClumps);
@@ -506,6 +558,7 @@ export class VegetationSystem {
     this.nearFerns = this.makeBucket(this.cardGeo, this.fernMat, Math.ceil(nearCap * 0.75));
     this.nearGrass = this.makeBucket(this.cardGeo, this.grassMat, Math.ceil(nearCap * 0.85));
     this.nearTallGrass = this.makeBucket(this.cardGeo, this.tallGrassMat, Math.ceil(nearCap * 0.85));
+    this.nearWildflowers = this.makeBucket(this.cardGeo, this.wildflowerMat, Math.ceil(nearCap * 0.75));
     this.nearMushrooms = this.makeBucket(this.cardGeo, this.mushroomMat, Math.ceil(nearCap * 0.45));
 
     this.midConiferClumps = this.makeBucket(this.cardGeo, this.coniferClumpMat, midCap);
@@ -572,6 +625,35 @@ export class VegetationSystem {
     this.invalidateCells();
   }
 
+  setSunnyGlades(sites: ReadonlyArray<SunnyGladeSite>): void {
+    this.sunnyGlades = sites.slice(0, MAX_ACTIVE_GLADES);
+    this.uniforms.uGladeCount.value = this.sunnyGlades.length;
+    const arr = this.uniforms.uGladeCenters.value;
+    for (let i = 0; i < MAX_ACTIVE_GLADES; i++) {
+      const s = this.sunnyGlades[i];
+      if (s) arr[i].set(s.cx, s.cz, s.radiusM * s.aspect * 0.92, 1);
+      else arr[i].set(0, 0, 1, 0);
+    }
+    this.invalidateCells();
+  }
+
+  getSunnyGlades(): ReadonlyArray<SunnyGladeSite> {
+    return this.sunnyGlades;
+  }
+
+  setGladeGoldenFactor(factor01: number): void {
+    this.uniforms.uGladeGolden.value = clamp(factor01, 0, 1);
+  }
+
+  setRedwoodBasins(sites: ReadonlyArray<RedwoodBasinSite>): void {
+    this.redwoodBasins = sites.slice(0, MAX_ACTIVE_REDWOOD_BASINS);
+    this.invalidateCells();
+  }
+
+  getRedwoodBasins(): ReadonlyArray<RedwoodBasinSite> {
+    return this.redwoodBasins;
+  }
+
   removeChunk(key: string): void {
     const prev = this.fields.get(key);
     if (!prev) return;
@@ -611,6 +693,7 @@ export class VegetationSystem {
   }
 
   sampleForestAt(wx: number, wz: number): ForestSample | null {
+    let base: ForestSample | null = null;
     const cached = this.lastFieldHit;
     if (
       cached &&
@@ -621,22 +704,93 @@ export class VegetationSystem {
     ) {
       const u = (wx - cached.minX) / cached.sizeM;
       const v = (wz - cached.minZ) / cached.sizeM;
-      return sampleForestFieldUV(cached.field, u, v);
-    }
-    for (const entry of this.fields.values()) {
-      if (
-        wx >= entry.minX &&
-        wx <= entry.minX + entry.sizeM &&
-        wz >= entry.minZ &&
-        wz <= entry.minZ + entry.sizeM
-      ) {
-        this.lastFieldHit = entry;
-        const u = (wx - entry.minX) / entry.sizeM;
-        const v = (wz - entry.minZ) / entry.sizeM;
-        return sampleForestFieldUV(entry.field, u, v);
+      base = sampleForestFieldUV(cached.field, u, v);
+    } else {
+      for (const entry of this.fields.values()) {
+        if (
+          wx >= entry.minX &&
+          wx <= entry.minX + entry.sizeM &&
+          wz >= entry.minZ &&
+          wz <= entry.minZ + entry.sizeM
+        ) {
+          this.lastFieldHit = entry;
+          const u = (wx - entry.minX) / entry.sizeM;
+          const v = (wz - entry.minZ) / entry.sizeM;
+          base = sampleForestFieldUV(entry.field, u, v);
+          break;
+        }
       }
     }
-    return null;
+
+    if (this.sunnyGlades.length > 0) {
+      for (let i = 0; i < this.sunnyGlades.length; i++) {
+        const g = this.sunnyGlades[i];
+        const nd = computeGladeNormDist(wx, wz, g);
+        if (nd < 0.88) {
+          // Wide open sunny meadow clearing with wildflowers & grass
+          const shrubEdge = clamp((nd - 0.35) / 0.55, 0.25, 0.85);
+          return {
+            density: 0,
+            species: SPECIES_BROADLEAF,
+            heightM: 18,
+            shrubDensity: shrubEdge,
+            forestType: FOREST_TYPE_SUNNY_GLADE,
+          };
+        }
+        if (nd < 1.38) {
+          // Lush natural framing ring of tall conifers, broadleaf oaks & birches (matches ref images)
+          const ringT = 1.0 - Math.abs((nd - 1.12) / 0.26);
+          const ringD = clamp(0.62 + ringT * 0.34, 0.58, 0.96);
+          const roll = hash2D(Math.floor(wx * 0.08), Math.floor(wz * 0.08), 9613 + g.id);
+          const sp =
+            roll > 0.62
+              ? SPECIES_BROADLEAF
+              : roll > 0.42
+                ? SPECIES_BIRCH
+                : roll > 0.22
+                  ? SPECIES_CONIFER
+                  : SPECIES_PINE;
+          return {
+            density: Math.max(base?.density ?? 0, ringD),
+            species: sp,
+            heightM: Math.max(base?.heightM ?? 20, 22 + roll * 9),
+            shrubDensity: Math.max(base?.shrubDensity ?? 0.5, 0.72),
+            forestType: base?.forestType ?? FOREST_TYPE_SUNNY_GLADE,
+          };
+        }
+      }
+    }
+
+    if (this.redwoodBasins.length > 0) {
+      for (let i = 0; i < this.redwoodBasins.length; i++) {
+        const rw = this.redwoodBasins[i];
+        const nd = computeRedwoodNormDist(wx, wz, rw);
+        if (nd < 0.96) {
+          // Clear regular small canopy trees so towering 3D redwoods keep wide cathedral sightlines
+          return {
+            density: 0,
+            species: SPECIES_NONE,
+            heightM: 40,
+            shrubDensity: 0.72,
+            forestType: FOREST_TYPE_REDWOOD_BASIN,
+          };
+        }
+        if (nd < 1.38) {
+          // Seamless tall conifer surround framing the outer slope of the basin
+          const ringT = 1.0 - Math.abs((nd - 1.15) / 0.23);
+          const ringD = clamp(0.54 + ringT * 0.34, 0.45, 0.90);
+          return {
+            density: Math.max(base?.density ?? 0, ringD),
+            species: base?.species ?? SPECIES_CONIFER,
+            heightM: Math.max(base?.heightM ?? 24, 28),
+            shrubDensity: Math.max(base?.shrubDensity ?? 0.55, 0.70),
+            forestType: base?.forestType ?? FOREST_TYPE_REDWOOD_BASIN,
+          };
+        }
+      }
+    }
+
+    return base;
   }
 
   private buildCachedCell(cellX: number, cellZ: number, band: 'near' | 'mid'): CachedCell | null {
@@ -673,6 +827,7 @@ export class VegetationSystem {
     const ferns: number[] = [];
     const grass: number[] = [];
     const tallGrass: number[] = [];
+    const wildflowers: number[] = [];
     const mushrooms: number[] = [];
     const coniferClumps: number[] = [];
     const broadClumps: number[] = [];
@@ -752,9 +907,11 @@ export class VegetationSystem {
               ? grass
               : gk === 'tallGrass'
                 ? tallGrass
-                : gk === 'mushroom'
-                  ? mushrooms
-                  : bushes;
+                : gk === 'wildflower'
+                  ? wildflowers
+                  : gk === 'mushroom'
+                    ? mushrooms
+                    : bushes;
         for (let k = 0; k < 16; k++) target.push(_m4.elements[k]);
         undergrowthCount++;
         continue;
@@ -844,6 +1001,7 @@ export class VegetationSystem {
       ferns: new Float32Array(ferns),
       grass: new Float32Array(grass),
       tallGrass: new Float32Array(tallGrass),
+      wildflowers: new Float32Array(wildflowers),
       mushrooms: new Float32Array(mushrooms),
       coniferClumps: new Float32Array(coniferClumps),
       broadClumps: new Float32Array(broadClumps),
@@ -976,6 +1134,7 @@ export class VegetationSystem {
     this.resetBucket(this.nearFerns);
     this.resetBucket(this.nearGrass);
     this.resetBucket(this.nearTallGrass);
+    this.resetBucket(this.nearWildflowers);
     this.resetBucket(this.nearMushrooms);
     this.resetBucket(this.midConiferClumps);
     this.resetBucket(this.midBroadClumps);
@@ -1034,6 +1193,7 @@ export class VegetationSystem {
       undergrowthUsed += this.appendBucket(this.nearFerns, c.ferns);
       undergrowthUsed += this.appendBucket(this.nearGrass, c.grass);
       undergrowthUsed += this.appendBucket(this.nearTallGrass, c.tallGrass);
+      undergrowthUsed += this.appendBucket(this.nearWildflowers, c.wildflowers);
       undergrowthUsed += this.appendBucket(this.nearMushrooms, c.mushrooms);
     }
 
@@ -1075,6 +1235,7 @@ export class VegetationSystem {
     this.finalizeBucket(this.nearFerns);
     this.finalizeBucket(this.nearGrass);
     this.finalizeBucket(this.nearTallGrass);
+    this.finalizeBucket(this.nearWildflowers);
     this.finalizeBucket(this.nearMushrooms);
     this.finalizeBucket(this.midConiferClumps);
     this.finalizeBucket(this.midBroadClumps);
@@ -1216,6 +1377,7 @@ export class VegetationSystem {
     this.disposeBucket(this.nearFerns);
     this.disposeBucket(this.nearGrass);
     this.disposeBucket(this.nearTallGrass);
+    this.disposeBucket(this.nearWildflowers);
     this.disposeBucket(this.nearMushrooms);
     this.disposeBucket(this.midConiferClumps);
     this.disposeBucket(this.midBroadClumps);
@@ -1235,6 +1397,7 @@ export class VegetationSystem {
     this.fernMat.dispose();
     this.grassMat.dispose();
     this.tallGrassMat.dispose();
+    this.wildflowerMat.dispose();
     this.mushroomMat.dispose();
     this.coniferClumpMat.dispose();
     this.broadClumpMat.dispose();
