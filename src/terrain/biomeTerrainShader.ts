@@ -57,6 +57,10 @@ export function createBiomeTerrainMaterial(
     shader.uniforms.uCloudShadowsOn = shared.uCloudShadowsOn;
     shader.uniforms.uCameraPos = shared.uCameraPos;
     shader.uniforms.uTreeLineM = shared.uTreeLineM;
+    shader.uniforms.uUnderwater = shared.uUnderwater;
+    shader.uniforms.uWaterSurfaceY = shared.uWaterSurfaceY;
+    shader.uniforms.uUnderwaterTime = shared.uUnderwaterTime;
+    shader.uniforms.uUnderwaterNight = shared.uUnderwaterNight;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -109,6 +113,10 @@ export function createBiomeTerrainMaterial(
         uniform float uCloudShadowsOn;
         uniform vec3 uCameraPos;
         uniform float uTreeLineM;
+        uniform float uUnderwater;
+        uniform float uWaterSurfaceY;
+        uniform float uUnderwaterTime;
+        uniform float uUnderwaterNight;
         varying vec3 vBiomeWorldPos;
         varying vec3 vBiomeWorldNormal;
 
@@ -228,6 +236,23 @@ export function createBiomeTerrainMaterial(
           float cThresh = mix(0.76, 0.24, clamp(uCloudCoverage, 0.0, 1.0));
           float cMask = smoothstep(cThresh, cThresh + 0.22, cDen);
           col *= mix(1.0, 0.80, cMask);
+        }
+
+        // Underwater-only animated caustics on the bed (zero cost & zero change above water)
+        if (uUnderwater > 0.5) {
+          float bedDepth = uWaterSurfaceY - vBiomeWorldPos.y;
+          if (bedDepth > 0.0) {
+            float t = uUnderwaterTime;
+            vec2 cp = vBiomeWorldPos.xz * 0.42;
+            float c1 = sin(cp.x * 1.9 + sin(cp.y * 1.7 + t * 1.45) + t * 0.9);
+            float c2 = sin(cp.y * 2.1 + cos(cp.x * 1.6 - t * 1.25) - t * 0.8);
+            float c3 = sin((cp.x + cp.y) * 1.4 + t * 1.15);
+            float caustic = pow(clamp((c1 * c2 + c3 * 0.35 + 0.55) * 0.65, 0.0, 1.0), 3.0);
+            float depthFade = exp(-bedDepth * 0.22);
+            float slopeFade = smoothstep(0.15, 0.72, max(0.0, vBiomeWorldNormal.y));
+            float dayMult = mix(1.0, 0.18, clamp(uUnderwaterNight, 0.0, 1.0));
+            col += vec3(0.24, 0.52, 0.50) * caustic * depthFade * slopeFade * dayMult * 0.95;
+          }
         }
 
         diffuseColor.rgb *= max(col, vec3(0.03));`,

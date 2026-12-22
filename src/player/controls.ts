@@ -11,7 +11,10 @@ export interface InputState {
   run: boolean;
   jump: boolean;
   descend: boolean;
+  swimSprint: boolean;
 }
+
+const DOUBLE_TAP_WINDOW_MS = 280;
 
 export type HotkeyName =
   | 'snap'
@@ -45,7 +48,9 @@ export class PlayerControls {
     run: false,
     jump: false,
     descend: false,
+    swimSprint: false,
   };
+  private lastForwardTapMs = 0;
 
   private readonly handleKeyDown: (e: KeyboardEvent) => void;
   private readonly handleKeyUp: (e: KeyboardEvent) => void;
@@ -66,6 +71,13 @@ export class PlayerControls {
       switch (e.code) {
         case 'KeyW':
         case 'ArrowUp':
+          if (!e.repeat && !this.input.forward) {
+            const now = performance.now();
+            if (now - this.lastForwardTapMs <= DOUBLE_TAP_WINDOW_MS) {
+              this.input.swimSprint = true;
+            }
+            this.lastForwardTapMs = now;
+          }
           this.input.forward = true;
           break;
         case 'KeyS':
@@ -139,6 +151,7 @@ export class PlayerControls {
         case 'KeyW':
         case 'ArrowUp':
           this.input.forward = false;
+          this.input.swimSprint = false;
           break;
         case 'KeyS':
         case 'ArrowDown':
@@ -226,6 +239,8 @@ export class PlayerControls {
     this.input.run = false;
     this.input.jump = false;
     this.input.descend = false;
+    this.input.swimSprint = false;
+    this.lastForwardTapMs = 0;
   }
 
   dispose(): void {

@@ -10,6 +10,14 @@ import type { AppConfig } from '../config';
 import { clamp, degToRad, lerp } from '../core/math';
 import type { HeightSampler } from '../terrain/heightSampler';
 import type { PlayerControls } from './controls';
+import {
+  computeWadeFactors,
+  stepSwimming,
+  updateSwimMode,
+  type SwimConfig,
+  type SwimState,
+  type WaterInfo,
+} from './swimming';
 
 export interface TrunkCircle {
   x: number;
@@ -34,6 +42,18 @@ export interface PlayerState {
   bobOffsetY?: number;
   stepEvent?: boolean;
   moveSpeed?: number;
+  // Wading & swimming state
+  swimming?: boolean;
+  wading?: boolean;
+  waterDepth?: number;
+  waterSurfaceY?: number;
+  swimVx?: number;
+  swimVz?: number;
+  wasInWater?: boolean;
+  swimBobPhase?: number;
+  strokeTimer?: number;
+  splashEvent?: number;
+  strokeEvent?: boolean;
 }
 
 const GRAVITY = 24;
@@ -41,6 +61,28 @@ const JUMP_SPEED = 8.4;
 const PLAYER_RADIUS_M = 0.42;
 const _normal = { x: 0, y: 1, z: 0 };
 const _trunksScratch: TrunkCircle[] = [];
+
+function toSwimConfig(cfg: AppConfig): SwimConfig {
+  return {
+    eyeHeightM: cfg.PLAYER_EYE_HEIGHT_M,
+    ankleDepthM: cfg.WADE_ANKLE_DEPTH_M,
+    kneeDepthM: cfg.WADE_KNEE_DEPTH_M,
+    waistDepthM: cfg.WADE_WAIST_DEPTH_M,
+    enterDepthM: cfg.SWIM_ENTER_DEPTH_M,
+    exitDepthM: cfg.SWIM_EXIT_DEPTH_M,
+    maxSpeedMps: cfg.SWIM_MAX_SPEED_MPS,
+    fastSpeedMps: cfg.SWIM_FAST_SPEED_MPS,
+    verticalSpeedMps: cfg.SWIM_VERTICAL_SPEED_MPS,
+    accel: cfg.SWIM_ACCEL,
+    drag: cfg.SWIM_DRAG,
+    buoyancy: cfg.SWIM_BUOYANCY,
+    headAboveM: cfg.SWIM_HEAD_ABOVE_M,
+    bobAmplitudeM: cfg.SWIM_BOB_AMPLITUDE_M,
+    bobSpeed: cfg.SWIM_BOB_SPEED,
+    entryDamp: cfg.SWIM_ENTRY_DAMP,
+    flowScale: cfg.SWIM_FLOW_SCALE,
+  };
+}
 
 export function stepPlayer(
   state: PlayerState,
@@ -50,9 +92,12 @@ export function stepPlayer(
   dtRaw: number,
   flatGroundY?: number,
   forestEnv?: ForestCollisionEnv,
+  waterAt?: (wx: number, wz: number) => WaterInfo | null,
 ): void {
   const dt = clamp(dtRaw, 0, 0.05);
   const inp = controls.input;
+  state.splashEvent = 0;
+  state.strokeEvent = false;
 
   const groundHere = flatGroundY !== undefined ? flatGroundY : sampler.heightAt(state.x, state.z);
   if (groundHere === null) {
@@ -114,11 +159,110 @@ export function stepPlayer(
     state.bobOffsetY = 0;
     state.stepEvent = false;
     state.moveSpeed = speed * mag;
+    state.swimming = false;
+    state.wading = false;
+    state.swimVx = 0;
+    state.swimVz = 0;
     return;
   }
 
-  // Walking/running speed with slope check & thick undergrowth slowdown
-  let speed = inp.run ? cfg.RUN_SPEED_MPS : cfg.WALK_SPEED_MPS;
+  // Water query (generated maps only; null in live streaming & diorama)
+  const swimCfg = waterAt ? toSwimConfig(cfg) : null;
+  const waterHere = waterAt ? waterAt(state.x, state.z) : null;
+  const feetY = state.y - cfg.PLAYER_EYE_HEIGHT_M;
+  const inWaterColumn = waterHere !== null && waterHere.depth > 0 && feetY <= waterHere.surfaceY + 0.15;
+  const wantSwim =
+    swimCfg !== null &&
+    waterHere !== null &&
+    updateSwimMode(Boolean(state.swimming), inWaterColumn ? waterHere : null, swimCfg);
+
+  if (wantSwim && swimCfg && waterAt) {
+    const swimState: SwimState = {
+      x: state.x,
+      y: state.y,
+      z: state.z,
+      vx: state.swimVx ?? 0,
+      vy: state.vy,
+      vz: state.swimVz ?? 0,
+      swimming: true,
+      wasInWater: Boolean(state.wasInWater),
+      swimBobPhase: state.swimBobPhase ?? 0,
+      strokeTimer: state.strokeTimer ?? 0.35,
+    };
+    const res = stepSwimming(
+      swimState,
+      {
+        moveX,
+        moveZ,
+        up: inp.jump,
+        // Shift swims down while swimming; Q/C also works as fallback
+        down: inp.run || inp.descend,
+        fast: inp.swimSprint,
+      },
+      swimCfg,
+      (x, z) => (flatGroundY !== undefined ? flatGroundY : sampler.heightAt(x, z)),
+      waterAt,
+      dt,
+      Math.tan(degToRad(cfg.MAX_WALK_SLOPE_DEG)),
+    );
+    state.x = swimState.x;
+    state.y = swimState.y;
+    state.z = swimState.z;
+    state.vy = swimState.vy;
+    state.swimVx = swimState.vx;
+    state.swimVz = swimState.vz;
+    state.swimming = swimState.swimming;
+    state.wasInWater = swimState.wasInWater;
+    state.swimBobPhase = swimState.swimBobPhase;
+    state.strokeTimer = swimState.strokeTimer;
+    state.grounded = false;
+    state.slopeDeg = 0;
+    state.bobOffsetY = res.bobOffsetY;
+    state.stepEvent = false;
+    state.moveSpeed = res.moveSpeed;
+    state.splashEvent = res.enteredWater ? res.splashIntensity : 0;
+    state.strokeEvent = res.strokeEvent;
+    const wFinal = waterAt(state.x, state.z);
+    state.waterDepth = wFinal?.depth ?? 0;
+    state.waterSurfaceY = wFinal?.surfaceY;
+    state.wading = !state.swimming && (wFinal?.depth ?? 0) >= 0.08;
+    if (res.exitedToLand) {
+      const eyeGround = res.groundY + cfg.PLAYER_EYE_HEIGHT_M;
+      if (state.y < eyeGround) {
+        state.y = eyeGround;
+        state.vy = 0;
+        state.grounded = true;
+      }
+    }
+    return;
+  }
+
+  // Transition cleanly out of swimming onto shallow ground / dry bank
+  if (state.swimming) {
+    state.swimming = false;
+    state.swimVx = 0;
+    state.swimVz = 0;
+  }
+
+  // Splash event when falling into shallow water while walking
+  const wasInWater = Boolean(state.wasInWater);
+  const nowInShallow = waterHere !== null && waterHere.depth > 0.08 && feetY <= waterHere.surfaceY + 0.08;
+  if (!wasInWater && nowInShallow && state.vy < -2.2) {
+    state.splashEvent = clamp(-state.vy / 11 + 0.15, 0.15, 1.0);
+    state.vy *= cfg.SWIM_ENTRY_DAMP;
+  }
+  state.wasInWater = nowInShallow;
+
+  const wade =
+    swimCfg !== null && nowInShallow && waterHere
+      ? computeWadeFactors(waterHere.depth, swimCfg)
+      : { speedMult: 1.0, jumpMult: 1.0, isWading: false };
+  state.wading = wade.isWading;
+  state.waterDepth = waterHere?.depth ?? 0;
+  state.waterSurfaceY = waterHere?.surfaceY;
+
+  // Walking/running speed with slope check, undergrowth slowdown & smooth wading slowdown
+  let speed = (inp.run ? cfg.RUN_SPEED_MPS : cfg.WALK_SPEED_MPS) * wade.speedMult;
   if (cfg.ENABLE_TREE_COLLISION && cfg.ENABLE_DENSE_FOREST && forestEnv?.shrubDensityAt) {
     const shrub = forestEnv.shrubDensityAt(state.x, state.z);
     if (shrub > 0.25) {
@@ -185,7 +329,7 @@ export function stepPlayer(
   const eyeGround = finalGround + cfg.PLAYER_EYE_HEIGHT_M;
 
   if (state.grounded && inp.jump) {
-    state.vy = JUMP_SPEED;
+    state.vy = JUMP_SPEED * wade.jumpMult;
     state.grounded = false;
   }
 

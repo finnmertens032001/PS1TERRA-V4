@@ -23,6 +23,7 @@ import type { GeneratedMapData } from './terrain/mapTypes';
 import { loadOptions, saveOptions, type GameOptions } from './storage/optionsStore';
 import { LightPool } from './world/lightPool';
 import { createTestScene } from './world/testScene';
+import { UnderwaterFx } from './world/underwaterFx';
 import { WorldManager } from './world/worldManager';
 import { PlayerControls } from './player/controls';
 import { stepPlayer, type ForestCollisionEnv, type PlayerState } from './player/collision';
@@ -113,6 +114,7 @@ const testScene = createTestScene(scene, {
   ground: tex.ground, walls: tex.walls, props: tex.props, foliage: tex.foliage,
   bark: tex.bark, lampGlow: tex.sky.lampGlow, shared: sharedUniforms,
 });
+const underwaterFx = new UnderwaterFx(scene);
 
 const audio = new AmbienceAudio(CONFIG.ENABLE_AUDIO, CONFIG.AUDIO_VOLUME);
 const unlockAudio = () => audio.unlock();
@@ -134,6 +136,31 @@ const tuningState: TuningState = { ambientScale: 1.0, sunScale: 1.0, cloudCovera
 let origin = createWorldOrigin(CONFIG.DEFAULT_LAT, CONFIG.DEFAULT_LON, CONFIG.CHUNK_ZOOM);
 const player: PlayerState = { x: 0, y: 1200, z: 0, vy: 0, grounded: false, waitingForTerrain: true, slopeDeg: 0 };
 const _playerVec = new THREE.Vector3();
+let camUnderwater = false;
+let camWaterSurfaceY = 0;
+
+function resetPlayerWaterState(): void {
+  player.swimming = false;
+  player.wading = false;
+  player.waterDepth = 0;
+  player.waterSurfaceY = undefined;
+  player.swimVx = 0;
+  player.swimVz = 0;
+  player.wasInWater = false;
+  player.splashEvent = 0;
+  player.strokeEvent = false;
+}
+
+function resetUnderwaterVisuals(): void {
+  camUnderwater = false;
+  camWaterSurfaceY = 0;
+  sharedUniforms.uUnderwater.value = 0;
+  sharedUniforms.uWaterSurfaceY.value = 0;
+  sharedUniforms.uUnderwaterNight.value = 0;
+  post.setUnderwater(0, 0, 0, CONFIG);
+  underwaterFx.reset();
+  audio.setUnderwater(false, 0);
+}
 
 const SHADOW_ORDER: ShadowMode[] = ['OFF', 'BLOB', 'REAL'];
 const tileDebug = new TileDebugOverlay(hudRoot);
@@ -314,6 +341,7 @@ function showScreen(next: AppScreen): void {
     if (document.pointerLockElement) document.exitPointerLock?.();
     controls.enabled = false;
     controls.clearInputs();
+    resetUnderwaterVisuals();
     hud.setVisible(false);
     canvasRoot.classList.add('hidden');
     mapGenerator.hide();
@@ -322,6 +350,7 @@ function showScreen(next: AppScreen): void {
     if (document.pointerLockElement) document.exitPointerLock?.();
     controls.enabled = false;
     controls.clearInputs();
+    resetUnderwaterVisuals();
     hud.setVisible(false);
     canvasRoot.classList.add('hidden');
     mainMenu.hide();
@@ -362,6 +391,8 @@ function startGeneratedMap(data: GeneratedMapData): void {
   player.vy = 0;
   player.grounded = false;
   player.waitingForTerrain = false;
+  resetPlayerWaterState();
+  resetUnderwaterVisuals();
   controls.yaw = 0.25;
   controls.pitch = -0.06;
   controls.flyMode = false;
@@ -393,6 +424,8 @@ chunkManager.onChunkTextureUpdated((info) => {
 
 function setMode(next: 'terrain' | 'diorama'): void {
   mode = next;
+  resetPlayerWaterState();
+  resetUnderwaterVisuals();
   const isTerrain = mode === 'terrain';
   if (playingGenerated) {
     heightfieldWorld.setVisible(isTerrain);
@@ -435,6 +468,8 @@ function loadLocation(raw: string): void {
   if (!parsed) { hud.setError('Invalid coordinates'); return; }
   hud.setError(null);
   playingGenerated = false;
+  resetPlayerWaterState();
+  resetUnderwaterVisuals();
   world.setWaterSampleProvider(null);
   world.vegetation.setWaterExclusion(null);
   heightfieldWorld.clear();
@@ -567,6 +602,10 @@ function afterDraw(cb: () => void): void {
 }
 
 const _forestFogTint = new THREE.Color(0x1f2d21);
+const _uwFogColor = new THREE.Color(CONFIG.UNDERWATER_FOG_COLOR);
+const _uwDeepColor = new THREE.Color(0x061b24);
+const _uwNightColor = new THREE.Color(0x02080e);
+const _waterQuery = (wx: number, wz: number) => heightfieldWorld.getWaterAt(wx, wz);
 const _forestEnv: ForestCollisionEnv = {
   collectTrunks: (px, pz, rad, out) => world.vegetation.collectNearbyTrunks(px, pz, rad, out),
   shrubDensityAt: (px, pz) => world.vegetation.sampleForestAt(px, pz)?.shrubDensity ?? 0,
@@ -591,7 +630,16 @@ function tick(): void {
   smoothedFrameMs = smoothedFrameMs * 0.85 + rawFrameMs * 0.15;
 
   if (mode === 'terrain') {
-    stepPlayer(player, controls, sampler, CONFIG, dt, undefined, _forestEnv);
+    stepPlayer(
+      player,
+      controls,
+      sampler,
+      CONFIG,
+      dt,
+      undefined,
+      _forestEnv,
+      playingGenerated ? _waterQuery : undefined,
+    );
     if (playingGenerated) {
       heightfieldWorld.clampToWorldBorder(player);
       heightfieldWorld.update(player.x, player.z, dt);
@@ -609,6 +657,24 @@ function tick(): void {
   camera.position.copy(_playerVec);
   camera.rotation.y = controls.yaw;
   camera.rotation.x = controls.pitch;
+
+  // Waterline transition with ±3 cm hysteresis so bobbing at the surface never flickers
+  const wasCamUnderwater = camUnderwater;
+  if (mode === 'terrain' && playingGenerated) {
+    const camWater = heightfieldWorld.getWaterAt(_playerVec.x, _playerVec.z);
+    if (camUnderwater) {
+      if (!camWater || _playerVec.y > camWater.surfaceY + 0.03) {
+        camUnderwater = false;
+      } else {
+        camWaterSurfaceY = camWater.surfaceY;
+      }
+    } else if (camWater && _playerVec.y < camWater.surfaceY - 0.03) {
+      camUnderwater = true;
+      camWaterSurfaceY = camWater.surfaceY;
+    }
+  } else {
+    camUnderwater = false;
+  }
 
   sharedUniforms.uCameraPos.value.copy(_playerVec);
   sharedUniforms.uTreeLineM.value = CONFIG.TREE_LINE_M;
@@ -641,6 +707,42 @@ function tick(): void {
   sun.color.setHex(pal.lightColor);
   sun.intensity = pal.lightIntensity * tuningState.sunScale * (1 - canopyDim * 0.38);
 
+  if (camUnderwater) {
+    const camDepth = Math.max(0, camWaterSurfaceY - _playerVec.y);
+    const depthT = clamp(camDepth / Math.max(1, CONFIG.UNDERWATER_ABSORPTION_DEPTH_M), 0, 1);
+    _uwFogColor
+      .setHex(CONFIG.UNDERWATER_FOG_COLOR)
+      .lerp(_uwDeepColor, depthT * 0.78)
+      .lerp(_uwNightColor, wf.celestial.nightFactor * 0.75);
+    fog.color.copy(_uwFogColor);
+    fog.near = CONFIG.UNDERWATER_FOG_NEAR_M * (1 - depthT * 0.42);
+    fog.far = Math.max(8, CONFIG.UNDERWATER_FOG_FAR_M * (1 - depthT * 0.40 - wf.celestial.nightFactor * 0.26));
+    (scene.background as THREE.Color).copy(_uwFogColor);
+    hemi.intensity *= 0.85 - depthT * 0.28;
+    sun.intensity *= 0.78 - depthT * 0.35;
+
+    sharedUniforms.uUnderwater.value = 1.0;
+    sharedUniforms.uWaterSurfaceY.value = camWaterSurfaceY;
+    sharedUniforms.uUnderwaterTime.value = elapsed;
+    sharedUniforms.uUnderwaterNight.value = wf.celestial.nightFactor;
+    post.setUnderwater(1.0, camDepth, wf.celestial.nightFactor, CONFIG);
+    audio.setUnderwater(true, camDepth);
+
+    if (!wasCamUnderwater) {
+      underwaterFx.spawnBubbles(_playerVec.x, _playerVec.y - 0.15, _playerVec.z, 18, 0.55);
+    }
+    underwaterFx.update(dt, elapsed, true, _playerVec, camWaterSurfaceY, player.moveSpeed ?? 0, wf.celestial.nightFactor);
+  } else {
+    if (wasCamUnderwater) {
+      audio.playSurfaceGasp();
+      resetUnderwaterVisuals();
+    } else {
+      sharedUniforms.uUnderwater.value = 0;
+      post.setUnderwater(0, 0, 0, CONFIG);
+      underwaterFx.update(dt, elapsed, false, _playerVec, 0, 0, 0);
+    }
+  }
+
   sharedUniforms.uCloudShadowOffset.value.copy(world.sky.getCloudShadowOffset());
   sharedUniforms.uCloudCoverage.value = wf.weather.cloudCoverage;
   sharedUniforms.uCloudShadowsOn.value = CONFIG.ENABLE_CLOUDS && CONFIG.ENABLE_CLOUD_SHADOWS ? 1.0 : 0.0;
@@ -652,8 +754,27 @@ function tick(): void {
     CONFIG,
   );
   audio.update(dt, wf.weather.windSpeed, wf.celestial.nightFactor, wf.waterDistM);
+  if (player.splashEvent && player.splashEvent > 0) {
+    audio.playSplash(player.splashEvent);
+    if (camUnderwater || player.swimming) {
+      underwaterFx.spawnBubbles(_playerVec.x, _playerVec.y - 0.25, _playerVec.z, Math.round(10 + player.splashEvent * 18), 0.65);
+    }
+  }
+  if (player.strokeEvent) {
+    audio.playSwimStroke();
+    if (camUnderwater) {
+      underwaterFx.spawnBubbles(_playerVec.x, _playerVec.y - 0.25, _playerVec.z, 6, 0.35);
+    }
+  }
   if (player.stepEvent) {
-    const surf: FootstepSurface = mode === 'diorama' ? 'asphalt' : player.slopeDeg > 28 ? 'rock' : 'grass';
+    const surf: FootstepSurface =
+      mode === 'diorama'
+        ? 'asphalt'
+        : playingGenerated && player.wading
+          ? 'splash'
+          : player.slopeDeg > 28
+            ? 'rock'
+            : 'grass';
     audio.playFootstep(surf, controls.input.run);
   }
 
@@ -710,8 +831,15 @@ function tick(): void {
       const ll = worldToLatLon(player.x, player.z, origin);
       if (playingGenerated && heightfieldWorld.loadedMap) {
         const m = heightfieldWorld.loadedMap;
+        const stateTag = controls.flyMode
+          ? ' · FLY'
+          : player.swimming
+            ? ' · SWIM'
+            : player.wading
+              ? ' · WADE'
+              : '';
         hud.setStatus(
-          `${ll.lat.toFixed(5)}, ${ll.lon.toFixed(5)} · ${player.y.toFixed(0)}m · ${m.params.mapSizeKm}×${m.params.mapSizeKm}km (${heightfieldWorld.chunkCount} chunks)${controls.flyMode ? ' · FLY' : ''}`,
+          `${ll.lat.toFixed(5)}, ${ll.lon.toFixed(5)} · ${player.y.toFixed(0)}m · ${m.params.mapSizeKm}×${m.params.mapSizeKm}km (${heightfieldWorld.chunkCount} chunks)${stateTag}`,
         );
       } else {
         const cs = chunkManager.stats;
@@ -743,6 +871,7 @@ window.addEventListener('beforeunload', () => {
   mainMenu.dispose(); optionsPanel.dispose(); loadMapPanel.dispose(); mapGenerator.dispose();
   controls.dispose(); world.dispose(); lightPool.dispose(); chunkManager.dispose();
   heightfieldWorld.dispose();
+  underwaterFx.dispose();
   testScene.dispose(); audio.dispose(); tuning.dispose(); tex.dispose();
   lowRes.dispose(); post.dispose(); hud.dispose(); tileDebug.dispose();
   renderer.dispose();

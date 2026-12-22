@@ -59,6 +59,27 @@ interface ChunkEntry {
 const TARGET_CHUNK_M = 512;
 const LOD_SEGS: readonly [number, number, number] = [64, 32, 16];
 const MAX_REED_TUFTS = 1600;
+const FLOW_CELL_M = 128;
+
+export interface WaterSample {
+  surfaceY: number;
+  depth: number;
+  flow: { x: number; z: number };
+}
+
+interface RiverFlowSeg {
+  ax: number;
+  az: number;
+  dx: number;
+  dz: number;
+  lenSq: number;
+  dirX: number;
+  dirZ: number;
+  halfW0: number;
+  halfW1: number;
+  speed0: number;
+  speed1: number;
+}
 
 export class HeightfieldWorld {
   private readonly group = new THREE.Group();
@@ -73,6 +94,8 @@ export class HeightfieldWorld {
   private readonly chunks: ChunkEntry[] = [];
   private readonly waterSamples: Array<{ x: number; y: number; z: number }> = [];
   private waterTileMap = new Map<number, WaterTile>();
+  private riverFlowGrid = new Map<number, RiverFlowSeg[]>();
+  private flowGridPerSide = 1;
   private map: GeneratedMapData | null = null;
   private biomeTex: THREE.DataTexture | null = null;
   private bankTex: THREE.DataTexture | null = null;
@@ -134,6 +157,7 @@ export class HeightfieldWorld {
     } else {
       this.waterTileMap.clear();
     }
+    this.buildRiverFlowIndex(data);
 
     // 1. Biome mask R8 texture + Bank/Beach RG texture (downsampled to <= 512 for fast upload)
     const texSize = Math.min(512, data.gridSize);
@@ -324,8 +348,11 @@ export class HeightfieldWorld {
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -2,
     });
-    this.waterMat.customProgramCacheKey = () => 'psx-hf-water-fresnel-v1';
+    this.waterMat.customProgramCacheKey = () => 'psx-hf-water-fresnel-v2';
     this.waterMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uUnderwater = this.shared.uUnderwater;
+      shader.uniforms.uUnderwaterTime = this.shared.uUnderwaterTime;
+      shader.uniforms.uUnderwaterNight = this.shared.uUnderwaterNight;
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
@@ -341,15 +368,38 @@ export class HeightfieldWorld {
         .replace(
           '#include <common>',
           `#include <common>
+          uniform float uUnderwater;
+          uniform float uUnderwaterTime;
+          uniform float uUnderwaterNight;
           varying vec3 vHfWaterWorldPos;`,
         )
         .replace(
           '#include <map_fragment>',
           `#include <map_fragment>
-          vec3 wViewDir = normalize(cameraPosition - vHfWaterWorldPos);
-          float wFresnel = pow(1.0 - max(wViewDir.y, 0.0), 3.0);
-          vec3 wSkyTint = vec3(0.58, 0.70, 0.79);
-          diffuseColor.rgb = mix(diffuseColor.rgb, wSkyTint, clamp(0.14 + wFresnel * 0.45, 0.0, 0.58));`,
+          if (!gl_FrontFacing && uUnderwater > 0.5) {
+            // Underwater underside: moving ripples + Snell's window overhead + dark reflection outside
+            vec3 uRay = normalize(vHfWaterWorldPos - cameraPosition);
+            vec2 wp = vHfWaterWorldPos.xz;
+            float t = uUnderwaterTime;
+            float rip1 = sin(wp.x * 0.65 + t * 2.1 + sin(wp.y * 0.43 - t * 1.4));
+            float rip2 = sin(wp.y * 0.78 - t * 1.8 + cos(wp.x * 0.52 + t * 1.1));
+            vec2 ripN = vec2(rip1 + rip2 * 0.5, rip2 - rip1 * 0.5) * 0.08;
+            vec3 wNorm = normalize(vec3(ripN.x, 1.0, ripN.y));
+            float cosUp = max(0.0, dot(uRay, wNorm));
+            // Water->air critical angle ~48.6 deg -> cos(48.6) ~= 0.661
+            float snell = smoothstep(0.60, 0.74, cosUp);
+            float rim = exp(-pow((cosUp - 0.67) * 14.0, 2.0)) * (0.55 + 0.45 * rip1);
+            float dayFade = mix(1.0, 0.22, clamp(uUnderwaterNight, 0.0, 1.0));
+            vec3 skyWin = vec3(0.56, 0.86, 0.94) * dayFade * (0.85 + 0.15 * rip2);
+            vec3 tirDark = vec3(0.04, 0.14, 0.17) * mix(1.0, 0.35, uUnderwaterNight) + vec3(0.06, 0.16, 0.18) * max(0.0, rip1);
+            diffuseColor.rgb = mix(tirDark, skyWin, snell) + vec3(0.28, 0.58, 0.64) * rim * 0.45 * dayFade;
+            diffuseColor.a = 0.96;
+          } else {
+            vec3 wViewDir = normalize(cameraPosition - vHfWaterWorldPos);
+            float wFresnel = pow(1.0 - max(wViewDir.y, 0.0), 3.0);
+            vec3 wSkyTint = vec3(0.58, 0.70, 0.79);
+            diffuseColor.rgb = mix(diffuseColor.rgb, wSkyTint, clamp(0.14 + wFresnel * 0.45, 0.0, 0.58));
+          }`,
         );
     };
 
@@ -690,6 +740,183 @@ export class HeightfieldWorld {
     return !Number.isNaN(d.activeWaterSurface[idx]) || d.bankWeight[idx] > 105 ? -10 : Infinity;
   }
 
+  private buildRiverFlowIndex(data: GeneratedMapData): void {
+    this.riverFlowGrid.clear();
+    this.flowGridPerSide = Math.max(1, Math.ceil(data.sizeM / FLOW_CELL_M));
+    const perSide = this.flowGridPerSide;
+    const half = data.halfM;
+    for (let ri = 0; ri < data.rivers.length; ri++) {
+      const pts = data.rivers[ri].points;
+      for (let si = 0; si < pts.length - 1; si++) {
+        const a = pts[si];
+        const b = pts[si + 1];
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const lenSq = dx * dx + dz * dz;
+        if (lenSq < 1e-4) continue;
+        const len = Math.sqrt(lenSq);
+        const halfW0 = Math.max(4, a.widthM * 0.5);
+        const halfW1 = Math.max(4, b.widthM * 0.5);
+        const r = Math.max(halfW0, halfW1) + 6;
+        const seg: RiverFlowSeg = {
+          ax: a.x,
+          az: a.z,
+          dx,
+          dz,
+          lenSq,
+          dirX: dx / len,
+          dirZ: dz / len,
+          halfW0,
+          halfW1,
+          speed0: a.speed,
+          speed1: b.speed,
+        };
+        const cx0 = clamp(Math.floor((Math.min(a.x, b.x) - r + half) / FLOW_CELL_M), 0, perSide - 1);
+        const cx1 = clamp(Math.floor((Math.max(a.x, b.x) + r + half) / FLOW_CELL_M), 0, perSide - 1);
+        const cz0 = clamp(Math.floor((Math.min(a.z, b.z) - r + half) / FLOW_CELL_M), 0, perSide - 1);
+        const cz1 = clamp(Math.floor((Math.max(a.z, b.z) + r + half) / FLOW_CELL_M), 0, perSide - 1);
+        for (let cz = cz0; cz <= cz1; cz++) {
+          for (let cx = cx0; cx <= cx1; cx++) {
+            const k = cz * perSide + cx;
+            let list = this.riverFlowGrid.get(k);
+            if (!list) {
+              list = [];
+              this.riverFlowGrid.set(k, list);
+            }
+            list.push(seg);
+          }
+        }
+      }
+    }
+  }
+
+  private sampleRiverFlowAt(wx: number, wz: number): { x: number; z: number } {
+    const d = this.map;
+    if (!d || this.riverFlowGrid.size === 0) return { x: 0, z: 0 };
+    const cx = Math.floor((wx + d.halfM) / FLOW_CELL_M);
+    const cz = Math.floor((wz + d.halfM) / FLOW_CELL_M);
+    if (cx < 0 || cz < 0 || cx >= this.flowGridPerSide || cz >= this.flowGridPerSide) return { x: 0, z: 0 };
+    const segs = this.riverFlowGrid.get(cz * this.flowGridPerSide + cx);
+    if (!segs) return { x: 0, z: 0 };
+    let bestSd = Infinity;
+    let fx = 0;
+    let fz = 0;
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      const t = clamp(((wx - s.ax) * s.dx + (wz - s.az) * s.dz) / s.lenSq, 0, 1);
+      const px = s.ax + s.dx * t;
+      const pz = s.az + s.dz * t;
+      const dist = Math.hypot(wx - px, wz - pz);
+      const hw = s.halfW0 + (s.halfW1 - s.halfW0) * t;
+      const sd = dist - hw;
+      if (sd <= 4 && sd < bestSd) {
+        bestSd = sd;
+        const spd = clamp(s.speed0 + (s.speed1 - s.speed0) * t, 0.2, 2.2);
+        fx = s.dirX * spd;
+        fz = s.dirZ * spd;
+      }
+    }
+    return { x: fx, z: fz };
+  }
+
+  /**
+   * Read-only water query taking surfaceY from the exact same water level arrays
+   * that build the visible water meshes (sparse 4 m water tiles first).
+   * Returns null whenever dry or depth <= 0 (never treats banks as water).
+   */
+  getWaterAt(wx: number, wz: number): WaterSample | null {
+    const d = this.map;
+    if (!d) return null;
+    if (wx < -d.halfM || wx > d.halfM || wz < -d.halfM || wz > d.halfM) return null;
+
+    let surfaceY: number | null = null;
+
+    // 1. Primary: sparse 4 m water tiles (exact match to rendered mesh)
+    if (d.waterTileMeta && this.waterTileMap.size > 0) {
+      const meta = d.waterTileMeta;
+      const tileSizeM = meta.tileCells * meta.cellSizeM;
+      const tx = Math.floor((wx + meta.halfM) / tileSizeM);
+      const tz = Math.floor((wz + meta.halfM) / tileSizeM);
+      if (tx >= 0 && tz >= 0 && tx < meta.tilesPerSide && tz < meta.tilesPerSide) {
+        const tile = this.waterTileMap.get(tz * meta.tilesPerSide + tx);
+        if (tile) {
+          const fx = clamp(((wx - tile.minX) / tile.sizeM) * (tile.gridSize - 1), 0, tile.gridSize - 1.0001);
+          const fz = clamp(((wz - tile.minZ) / tile.sizeM) * (tile.gridSize - 1), 0, tile.gridSize - 1.0001);
+          const x0 = Math.floor(fx);
+          const z0 = Math.floor(fz);
+          const u = fx - x0;
+          const v = fz - z0;
+          const r0 = z0 * tile.gridSize;
+          const r1 = r0 + tile.gridSize;
+          const sd =
+            (tile.sdf[r0 + x0] * (1 - u) + tile.sdf[r0 + x0 + 1] * u) * (1 - v) +
+            (tile.sdf[r1 + x0] * (1 - u) + tile.sdf[r1 + x0 + 1] * u) * v;
+          if (sd <= WATER_EDGE_TUCK_M) {
+            const l00 = tile.level[r0 + x0];
+            const l10 = tile.level[r0 + x0 + 1];
+            const l01 = tile.level[r1 + x0];
+            const l11 = tile.level[r1 + x0 + 1];
+            let wSum = 0;
+            let ySum = 0;
+            const w00 = (1 - u) * (1 - v);
+            const w10 = u * (1 - v);
+            const w01 = (1 - u) * v;
+            const w11 = u * v;
+            if (!Number.isNaN(l00)) { wSum += w00; ySum += l00 * w00; }
+            if (!Number.isNaN(l10)) { wSum += w10; ySum += l10 * w10; }
+            if (!Number.isNaN(l01)) { wSum += w01; ySum += l01 * w01; }
+            if (!Number.isNaN(l11)) { wSum += w11; ySum += l11 * w11; }
+            if (wSum > 0) surfaceY = ySum / wSum;
+          }
+        }
+      }
+    } else if (d.waterSdf && d.waterSdfLevel && d.waterSdfSize >= 8) {
+      // 2. Fallback: unified dense SDF level grid
+      const n = d.waterSdfSize;
+      const iso = Math.max(0.8, (d.sizeM / n) * 0.2);
+      const sd = sampleWaterSdfWorld(d.waterSdf, n, d.sizeM, wx, wz);
+      if (sd <= iso) {
+        const fx = clamp(((wx + d.halfM) / d.sizeM) * (n - 1), 0, n - 1.0001);
+        const fz = clamp(((wz + d.halfM) / d.sizeM) * (n - 1), 0, n - 1.0001);
+        const x0 = Math.floor(fx);
+        const z0 = Math.floor(fz);
+        const u = fx - x0;
+        const v = fz - z0;
+        const r0 = z0 * n;
+        const r1 = r0 + n;
+        let wSum = 0;
+        let ySum = 0;
+        const add = (val: number, w: number) => {
+          if (!Number.isNaN(val)) { wSum += w; ySum += val * w; }
+        };
+        add(d.waterSdfLevel[r0 + x0], (1 - u) * (1 - v));
+        add(d.waterSdfLevel[r0 + x0 + 1], u * (1 - v));
+        add(d.waterSdfLevel[r1 + x0], (1 - u) * v);
+        add(d.waterSdfLevel[r1 + x0 + 1], u * v);
+        if (wSum > 0) surfaceY = ySum / wSum;
+      }
+    } else {
+      // 3. Legacy saved maps
+      const gx = clamp(Math.round(((wx + d.halfM) / d.sizeM) * (d.gridSize - 1)), 0, d.gridSize - 1);
+      const gz = clamp(Math.round(((wz + d.halfM) / d.sizeM) * (d.gridSize - 1)), 0, d.gridSize - 1);
+      const lv = d.activeWaterSurface[gz * d.gridSize + gx];
+      if (!Number.isNaN(lv)) surfaceY = lv;
+      else if (d.params.seaLevelEnabled) surfaceY = d.minElev + d.params.seaLevelOffsetM;
+    }
+
+    if (surfaceY === null || Number.isNaN(surfaceY)) return null;
+
+    const terrainY = this.sampler.heightAt(wx, wz) ?? sampleHeightfieldWorld(d.heights, d.gridSize, d.sizeM, wx, wz);
+    const depth = surfaceY - terrainY;
+    if (depth <= 0) return null;
+
+    return {
+      surfaceY,
+      depth,
+      flow: this.sampleRiverFlowAt(wx, wz),
+    };
+  }
+
   getWaterSamples(): ReadonlyArray<{ x: number; y: number; z: number }> {
     return this.waterSamples;
   }
@@ -708,6 +935,7 @@ export class HeightfieldWorld {
     this.chunks.length = 0;
     this.sampler.unregister('hf:world');
     this.waterTileMap.clear();
+    this.riverFlowGrid.clear();
     while (this.waterGroup.children.length > 0) {
       const obj = this.waterGroup.children.pop()!;
       if ((obj as THREE.Mesh).geometry) (obj as THREE.Mesh).geometry.dispose();

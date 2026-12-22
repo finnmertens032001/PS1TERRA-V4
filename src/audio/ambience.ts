@@ -7,18 +7,21 @@
  * Unlocked strictly on user gesture; respects master volume and mute state.
  */
 
-export type FootstepSurface = 'grass' | 'dirt' | 'rock' | 'asphalt';
+export type FootstepSurface = 'grass' | 'dirt' | 'rock' | 'asphalt' | 'splash';
 
 export class AmbienceAudio {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private envFilter: BiquadFilterNode | null = null;
   private windGain: GainNode | null = null;
   private windFilter: BiquadFilterNode | null = null;
   private waterGain: GainNode | null = null;
+  private underwaterGain: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private enabled = true;
   private volume = 0.45;
   private unlocked = false;
+  private isUnderwater = false;
   private birdTimer = 2.0;
   private cricketTimer = 0.6;
 
@@ -44,6 +47,14 @@ export class AmbienceAudio {
       this.masterGain.gain.value = this.enabled ? this.volume : 0;
       this.masterGain.connect(ctx.destination);
 
+      // Low-pass muffling filter for underwater ambience (20 kHz = transparent above water)
+      const envFilter = ctx.createBiquadFilter();
+      envFilter.type = 'lowpass';
+      envFilter.frequency.value = 20000;
+      envFilter.Q.value = 0.7;
+      envFilter.connect(this.masterGain);
+      this.envFilter = envFilter;
+
       // Shared 2-second white noise buffer
       const buf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
       const data = buf.getChannelData(0);
@@ -60,7 +71,7 @@ export class AmbienceAudio {
       windFilter.Q.value = 0.85;
       const windGain = ctx.createGain();
       windGain.gain.value = 0.05;
-      windSrc.connect(windFilter).connect(windGain).connect(this.masterGain);
+      windSrc.connect(windFilter).connect(windGain).connect(envFilter);
       windSrc.start();
       this.windFilter = windFilter;
       this.windGain = windGain;
@@ -74,9 +85,23 @@ export class AmbienceAudio {
       waterFilter.frequency.value = 950;
       const waterGain = ctx.createGain();
       waterGain.gain.value = 0;
-      waterSrc.connect(waterFilter).connect(waterGain).connect(this.masterGain);
+      waterSrc.connect(waterFilter).connect(waterGain).connect(envFilter);
       waterSrc.start();
       this.waterGain = waterGain;
+
+      // Looping low submerged rumble (only audible underwater)
+      const uwSrc = ctx.createBufferSource();
+      uwSrc.buffer = buf;
+      uwSrc.loop = true;
+      const uwFilter = ctx.createBiquadFilter();
+      uwFilter.type = 'lowpass';
+      uwFilter.frequency.value = 145;
+      uwFilter.Q.value = 1.1;
+      const uwGain = ctx.createGain();
+      uwGain.gain.value = 0;
+      uwSrc.connect(uwFilter).connect(uwGain).connect(this.masterGain);
+      uwSrc.start();
+      this.underwaterGain = uwGain;
 
       this.unlocked = true;
     } catch {
@@ -95,6 +120,20 @@ export class AmbienceAudio {
     this.volume = Math.max(0, Math.min(1, vol));
     if (this.masterGain && this.ctx && this.enabled) {
       this.masterGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.08);
+    }
+  }
+
+  setUnderwater(underwater: boolean, depthM = 0): void {
+    this.isUnderwater = underwater;
+    if (!this.unlocked || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const dNorm = Math.max(0, Math.min(1, depthM / 10));
+    if (this.envFilter) {
+      const targetFreq = underwater ? 380 - dNorm * 170 : 20000;
+      this.envFilter.frequency.setTargetAtTime(targetFreq, now, underwater ? 0.09 : 0.07);
+    }
+    if (this.underwaterGain) {
+      this.underwaterGain.gain.setTargetAtTime(underwater ? 0.24 + dNorm * 0.14 : 0, now, 0.12);
     }
   }
 
@@ -136,6 +175,27 @@ export class AmbienceAudio {
     if (!this.unlocked || !this.ctx || !this.noiseBuffer || !this.masterGain || !this.enabled) return;
     if (this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
+    const dest = this.envFilter ?? this.masterGain;
+
+    if (surface === 'splash') {
+      // Wet splashing footstep: bright short burst + lower slosh body
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1450 + Math.random() * 450, now);
+      bp.frequency.exponentialRampToValueAtTime(520, now + 0.16);
+      bp.Q.value = 0.85;
+      const gain = this.ctx.createGain();
+      const peak = running ? 0.22 : 0.14;
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(peak, now + 0.014);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+      src.connect(bp).connect(gain).connect(dest);
+      src.start(now, Math.random() * 1.2, 0.22);
+      return;
+    }
+
     const src = this.ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
 
@@ -151,8 +211,86 @@ export class AmbienceAudio {
     gain.gain.exponentialRampToValueAtTime(peak, now + 0.012);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
 
-    src.connect(filter).connect(gain).connect(this.masterGain);
+    src.connect(filter).connect(gain).connect(dest);
     src.start(now, Math.random() * 1.4, 0.11);
+  }
+
+  playSplash(intensity = 0.6): void {
+    if (!this.unlocked || !this.ctx || !this.noiseBuffer || !this.masterGain || !this.enabled) return;
+    if (this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const k = Math.max(0.15, Math.min(1, intensity));
+    const dest = this.masterGain;
+
+    // Surface spray burst
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(1750 + k * 650, now);
+    filter.frequency.exponentialRampToValueAtTime(280, now + 0.34 + k * 0.25);
+    filter.Q.value = 0.7;
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.exponentialRampToValueAtTime(0.18 + k * 0.22, now + 0.018);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.38 + k * 0.28);
+    src.connect(filter).connect(gain).connect(dest);
+    src.start(now, Math.random() * 1.0, 0.72);
+
+    // Low plunge thump
+    const osc = this.ctx.createOscillator();
+    const thumpGain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(150 + k * 60, now);
+    osc.frequency.exponentialRampToValueAtTime(48, now + 0.22);
+    thumpGain.gain.setValueAtTime(0.001, now);
+    thumpGain.gain.linearRampToValueAtTime(0.14 * k, now + 0.015);
+    thumpGain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    osc.connect(thumpGain).connect(dest);
+    osc.start(now);
+    osc.stop(now + 0.26);
+  }
+
+  playSwimStroke(): void {
+    if (!this.unlocked || !this.ctx || !this.noiseBuffer || !this.masterGain || !this.enabled) return;
+    if (this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const dest = this.isUnderwater ? this.masterGain : (this.envFilter ?? this.masterGain);
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(this.isUnderwater ? 260 : 620, now);
+    filter.frequency.exponentialRampToValueAtTime(this.isUnderwater ? 140 : 280, now + 0.28);
+    filter.Q.value = 1.0;
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(this.isUnderwater ? 0.14 : 0.12, now + 0.06);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+
+    src.connect(filter).connect(gain).connect(dest);
+    src.start(now, Math.random() * 1.2, 0.36);
+  }
+
+  playSurfaceGasp(): void {
+    if (!this.unlocked || !this.ctx || !this.noiseBuffer || !this.masterGain || !this.enabled) return;
+    if (this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(920, now);
+    filter.frequency.exponentialRampToValueAtTime(2200, now + 0.16);
+    filter.Q.value = 1.6;
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.11, now + 0.035);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    src.connect(filter).connect(gain).connect(this.masterGain);
+    src.start(now, Math.random() * 1.2, 0.26);
   }
 
   private playBirdChirp(): void {
@@ -168,7 +306,7 @@ export class AmbienceAudio {
     gain.gain.setValueAtTime(0.001, now);
     gain.gain.linearRampToValueAtTime(0.032, now + 0.02);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
-    osc.connect(gain).connect(this.masterGain);
+    osc.connect(gain).connect(this.envFilter ?? this.masterGain);
     osc.start(now);
     osc.stop(now + 0.15);
   }
@@ -183,7 +321,7 @@ export class AmbienceAudio {
     gain.gain.setValueAtTime(0.001, now);
     gain.gain.linearRampToValueAtTime(0.014, now + 0.012);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
-    osc.connect(gain).connect(this.masterGain);
+    osc.connect(gain).connect(this.envFilter ?? this.masterGain);
     osc.start(now);
     osc.stop(now + 0.06);
   }

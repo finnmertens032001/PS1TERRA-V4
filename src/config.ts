@@ -113,6 +113,29 @@ export interface AppConfig {
   // Phase E — Ambient Audio
   ENABLE_AUDIO: boolean;               // Synthesized Web Audio ambience toggle. Negligible CPU.
   AUDIO_VOLUME: number;                // Master ambience volume (0..1). Free.
+
+  // Swimming, Wading & Underwater Visuals (generated maps)
+  WADE_ANKLE_DEPTH_M: number;          // Ankle-deep threshold (m). Free.
+  WADE_KNEE_DEPTH_M: number;           // Knee-deep threshold (m, ~70% speed). Free.
+  WADE_WAIST_DEPTH_M: number;          // Waist-deep threshold (m, ~45% speed). Free.
+  SWIM_ENTER_DEPTH_M: number;          // Water depth to begin swimming (m). Free.
+  SWIM_EXIT_DEPTH_M: number;           // Water depth to return to wading (m, hysteresis). Free.
+  SWIM_MAX_SPEED_MPS: number;          // Top default horizontal swim speed (m/s). Free.
+  SWIM_FAST_SPEED_MPS: number;         // Fast swim speed when double-tapping W (m/s). Free.
+  SWIM_VERTICAL_SPEED_MPS: number;     // Vertical swim speed (Space up / Shift down). Free.
+  SWIM_ACCEL: number;                  // Swim acceleration responsiveness (m/s²). Free.
+  SWIM_DRAG: number;                   // Water drag (1/s) controlling glide distance. Free.
+  SWIM_BUOYANCY: number;               // Gentle upward buoyancy spring toward surface. Free.
+  SWIM_HEAD_ABOVE_M: number;           // Idle eye height above surface (m). Free.
+  SWIM_BOB_AMPLITUDE_M: number;        // Idle surface bob amplitude (m). Free.
+  SWIM_BOB_SPEED: number;              // Idle surface bob frequency (rad/s). Free.
+  SWIM_ENTRY_DAMP: number;             // Vertical speed retention on falling splashdown. Free.
+  SWIM_FLOW_SCALE: number;             // River current push multiplier. Free.
+  UNDERWATER_FOG_COLOR: number;        // Shallow blue-green underwater fog hex. Free.
+  UNDERWATER_FOG_NEAR_M: number;       // Underwater fog start distance (m). Free.
+  UNDERWATER_FOG_FAR_M: number;        // Underwater fog end distance (m). Free.
+  UNDERWATER_WOBBLE_STRENGTH: number;  // Subtle underwater post-process UV wobble. Free.
+  UNDERWATER_ABSORPTION_DEPTH_M: number; // Depth scale (m) for Beer-Lambert red-first fade. Free.
 }
 
 /** Sun-elevation keyframes matching sunny PS2-era daytime & readable blue night. */
@@ -251,6 +274,28 @@ export const DEFAULT_CONFIG: AppConfig = {
 
   ENABLE_AUDIO: true,
   AUDIO_VOLUME: 0.45,
+
+  WADE_ANKLE_DEPTH_M: 0.18,
+  WADE_KNEE_DEPTH_M: 0.55,
+  WADE_WAIST_DEPTH_M: 1.1,
+  SWIM_ENTER_DEPTH_M: 1.35,
+  SWIM_EXIT_DEPTH_M: 1.15,
+  SWIM_MAX_SPEED_MPS: 2.3,
+  SWIM_FAST_SPEED_MPS: 3.6,
+  SWIM_VERTICAL_SPEED_MPS: 1.25,
+  SWIM_ACCEL: 5.5,
+  SWIM_DRAG: 3.4,
+  SWIM_BUOYANCY: 10.5,
+  SWIM_HEAD_ABOVE_M: 0.14,
+  SWIM_BOB_AMPLITUDE_M: 0.045,
+  SWIM_BOB_SPEED: 1.9,
+  SWIM_ENTRY_DAMP: 0.28,
+  SWIM_FLOW_SCALE: 0.55,
+  UNDERWATER_FOG_COLOR: 0x164a52,
+  UNDERWATER_FOG_NEAR_M: 1.5,
+  UNDERWATER_FOG_FAR_M: 28,
+  UNDERWATER_WOBBLE_STRENGTH: 0.0045,
+  UNDERWATER_ABSORPTION_DEPTH_M: 14,
 };
 
 export const CONFIG: AppConfig = {

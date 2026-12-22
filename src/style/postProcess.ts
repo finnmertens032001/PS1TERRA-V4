@@ -29,6 +29,11 @@ uniform float uGammaLift;
 uniform float uSaturation;
 uniform float uGrainStrength;
 uniform float uTime;
+uniform float uUnderwater;
+uniform float uUnderwaterDepth;
+uniform float uUnderwaterNight;
+uniform float uUnderwaterWobble;
+uniform float uUnderwaterAbsorbDepth;
 varying vec2 vUv;
 
 float bayer4(vec2 p) {
@@ -59,8 +64,29 @@ float grainHash(vec2 p, float t) {
 }
 
 void main() {
-  vec2 px = floor(vUv * uInternalRes) + 0.5;
+  vec2 uv = vUv;
+  if (uUnderwater > 0.001) {
+    float w = uUnderwaterWobble * uUnderwater;
+    uv.x += sin(uv.y * 14.0 + uTime * 2.1) * w + sin(uv.y * 29.0 - uTime * 1.4) * (w * 0.35);
+    uv.y += cos(uv.x * 11.0 + uTime * 1.7) * (w * 0.85);
+    uv = clamp(uv, vec2(0.001), vec2(0.999));
+  }
+  vec2 px = floor(uv * uInternalRes) + 0.5;
   vec3 col = texture2D(tDiffuse, px / uInternalRes).rgb;
+
+  // Underwater Beer-Lambert red-first absorption & depth/night darkening
+  if (uUnderwater > 0.001) {
+    float dNorm = max(0.0, uUnderwaterDepth) / max(1.0, uUnderwaterAbsorbDepth);
+    vec3 absorb = exp(-vec3(2.35, 0.72, 0.34) * dNorm * 1.25);
+    vec3 deepTint = mix(vec3(0.06, 0.23, 0.28), vec3(0.012, 0.04, 0.07), clamp(uUnderwaterNight, 0.0, 1.0));
+    float tintMix = clamp(1.0 - exp(-dNorm * 0.9), 0.0, 0.78);
+    vec3 uwCol = col * mix(vec3(1.0), absorb, 0.85);
+    uwCol = mix(uwCol, deepTint, tintMix * 0.55);
+    float depthDark = mix(0.96, 0.50, clamp(dNorm * 0.65, 0.0, 1.0));
+    float nightDark = mix(1.0, 0.55, clamp(uUnderwaterNight, 0.0, 1.0));
+    uwCol *= depthDark * nightDark;
+    col = mix(col, uwCol, uUnderwater);
+  }
 
   // Exposure + linear-to-display gamma lift so sunny days feel bright and nights readable
   col = max(col * uExposureLift, vec3(0.0));
@@ -101,6 +127,11 @@ export class PostProcessPass {
         uSaturation: { value: cfg.SATURATION },
         uGrainStrength: { value: cfg.FILM_GRAIN_STRENGTH },
         uTime: { value: 0 },
+        uUnderwater: { value: 0 },
+        uUnderwaterDepth: { value: 0 },
+        uUnderwaterNight: { value: 0 },
+        uUnderwaterWobble: { value: cfg.UNDERWATER_WOBBLE_STRENGTH },
+        uUnderwaterAbsorbDepth: { value: cfg.UNDERWATER_ABSORPTION_DEPTH_M },
       },
       vertexShader: VERT,
       fragmentShader: FRAG,
@@ -123,6 +154,17 @@ export class PostProcessPass {
     this.material.uniforms.uGammaLift.value = cfg.GAMMA_LIFT;
     this.material.uniforms.uSaturation.value = cfg.SATURATION;
     this.material.uniforms.uGrainStrength.value = cfg.FILM_GRAIN_STRENGTH;
+    this.material.uniforms.uUnderwaterWobble.value = cfg.UNDERWATER_WOBBLE_STRENGTH;
+    this.material.uniforms.uUnderwaterAbsorbDepth.value = cfg.UNDERWATER_ABSORPTION_DEPTH_M;
+  }
+
+  setUnderwater(amount: number, depthM: number, nightFactor: number, cfg: AppConfig): void {
+    const u = Math.max(0, Math.min(1, amount));
+    this.material.uniforms.uUnderwater.value = u;
+    this.material.uniforms.uUnderwaterDepth.value = u > 0 ? Math.max(0, depthM) : 0;
+    this.material.uniforms.uUnderwaterNight.value = u > 0 ? Math.max(0, Math.min(1, nightFactor)) : 0;
+    this.material.uniforms.uUnderwaterWobble.value = cfg.UNDERWATER_WOBBLE_STRENGTH;
+    this.material.uniforms.uUnderwaterAbsorbDepth.value = cfg.UNDERWATER_ABSORPTION_DEPTH_M;
   }
 
   setTime(t: number): void {

@@ -21,6 +21,10 @@ export interface PsxSharedUniforms {
   uTreeLineM: THREE.IUniform<number>;
   uBaseElevation: THREE.IUniform<number>;
   uForestMidRadiusM: THREE.IUniform<number>;
+  uUnderwater: THREE.IUniform<number>;
+  uWaterSurfaceY: THREE.IUniform<number>;
+  uUnderwaterTime: THREE.IUniform<number>;
+  uUnderwaterNight: THREE.IUniform<number>;
 }
 
 export function createPsxSharedUniforms(
@@ -48,6 +52,10 @@ export function createPsxSharedUniforms(
     uTreeLineM: { value: 1800 },
     uBaseElevation: { value: 0 },
     uForestMidRadiusM: { value: 700 },
+    uUnderwater: { value: 0 },
+    uWaterSurfaceY: { value: 0 },
+    uUnderwaterTime: { value: 0 },
+    uUnderwaterNight: { value: 0 },
   };
 }
 
