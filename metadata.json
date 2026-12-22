@@ -1,0 +1,6 @@
+{
+  "name": "Real Terrain Walker PSX",
+  "description": "Walk any real-world location from Google Maps coordinates at 1:1 scale rendered in a gritty PS1 and early-2000s PC game style.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,189 @@
+/**
+ * Procedural PS1 ground material driven strictly by the biome mask, slope, and altitude.
+ * NEVER samples or displays satellite imagery.
+ * Samples a 2x2 neighborhood of the biome mask texture for soft blends between biomes.
+ */
+
+import * as THREE from 'three';
+import type { PsxSharedUniforms } from '../style/psxShaderChunks';
+import type { GroundTextureSet } from '../textures/ground';
+
+export function createBiomeTerrainMaterial(
+  biomeTex: THREE.DataTexture,
+  biomeTexSize: number,
+  ground: GroundTextureSet,
+  cliffMap: THREE.Texture,
+  shared: PsxSharedUniforms,
+  worldSizeM: number,
+  minElev: number,
+  maxElev: number,
+): THREE.MeshLambertMaterial {
+  const mat = new THREE.MeshLambertMaterial({
+    color: 0xffffff,
+    flatShading: false,
+  });
+
+  mat.customProgramCacheKey = () => 'psx-biome-terrain-v1';
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uBiomeMap = { value: biomeTex };
+    shader.uniforms.uBiomeTexSize = { value: biomeTexSize };
+    shader.uniforms.uWorldSizeM = { value: worldSizeM };
+    shader.uniforms.uMinElev = { value: minElev };
+    shader.uniforms.uMaxElev = { value: maxElev };
+    shader.uniforms.uForestTex = { value: ground.forestFloor };
+    shader.uniforms.uForestCanopyTex = { value: ground.forestCanopy };
+    shader.uniforms.uGrassTex = { value: ground.grass };
+    shader.uniforms.uRockTex = { value: ground.rock };
+    shader.uniforms.uSoilTex = { value: ground.dirt };
+    shader.uniforms.uSandTex = { value: ground.sand };
+    shader.uniforms.uGrimeTex = { value: ground.grimeOverlay };
+    shader.uniforms.uCliffTex = { value: cliffMap };
+    shader.uniforms.uSnowTex = { value: ground.snow };
+
+    shader.uniforms.uResolution = shared.uResolution;
+    shader.uniforms.uSnapEnabled = shared.uSnapEnabled;
+    shader.uniforms.uCloudShadowTex = shared.uCloudShadowTex;
+    shader.uniforms.uCloudShadowOffset = shared.uCloudShadowOffset;
+    shader.uniforms.uCloudShadowScale = shared.uCloudShadowScale;
+    shader.uniforms.uCloudCoverage = shared.uCloudCoverage;
+    shader.uniforms.uCloudShadowsOn = shared.uCloudShadowsOn;
+    shader.uniforms.uCameraPos = shared.uCameraPos;
+    shader.uniforms.uTreeLineM = shared.uTreeLineM;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform vec2 uResolution;
+        uniform float uSnapEnabled;
+        varying vec3 vBiomeWorldPos;
+        varying vec3 vBiomeWorldNormal;`,
+      )
+      .replace(
+        '#include <project_vertex>',
+        `#include <project_vertex>
+        vBiomeWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        vBiomeWorldNormal = normalize(mat3(modelMatrix) * objectNormal);
+        if (uSnapEnabled > 0.5) {
+          vec2 grid = max(uResolution * 0.5, vec2(64.0));
+          vec4 sn = gl_Position;
+          sn.xy = floor((sn.xy / max(sn.w, 0.001)) * grid + 0.5) / grid * sn.w;
+          gl_Position = sn;
+        }`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform sampler2D uBiomeMap;
+        uniform float uBiomeTexSize;
+        uniform float uWorldSizeM;
+        uniform float uMinElev;
+        uniform float uMaxElev;
+        uniform sampler2D uForestTex;
+        uniform sampler2D uForestCanopyTex;
+        uniform sampler2D uGrassTex;
+        uniform sampler2D uRockTex;
+        uniform sampler2D uSoilTex;
+        uniform sampler2D uSandTex;
+        uniform sampler2D uGrimeTex;
+        uniform sampler2D uCliffTex;
+        uniform sampler2D uSnowTex;
+        uniform sampler2D uCloudShadowTex;
+        uniform vec2 uCloudShadowOffset;
+        uniform float uCloudShadowScale;
+        uniform float uCloudCoverage;
+        uniform float uCloudShadowsOn;
+        uniform vec3 uCameraPos;
+        uniform float uTreeLineM;
+        varying vec3 vBiomeWorldPos;
+        varying vec3 vBiomeWorldNormal;
+
+        vec3 sampleBiomeColor(float code, vec2 tileUv, float camDist, float elevM, vec3 wNorm) {
+          int b = int(floor(code * 255.0 + 0.5));
+          if (b == 1) {
+            // Forest floor near + canopy crown relief far
+            vec3 floorC = texture2D(uForestTex, tileUv * 1.1).rgb * 0.9;
+            float farB = smoothstep(220.0, 720.0, camDist);
+            if (farB > 0.01) {
+              vec3 canopy = texture2D(uForestCanopyTex, vBiomeWorldPos.xz * 0.018).rgb;
+              float relief = clamp(0.84 + wNorm.x * 0.16 - wNorm.z * 0.22, 0.66, 1.16);
+              float altConifer = smoothstep(0.32, 0.65, elevM / max(uTreeLineM, 100.0));
+              vec3 tint = mix(vec3(1.06, 1.12, 0.88), vec3(0.72, 0.86, 0.76), altConifer);
+              floorC = mix(floorC, canopy * tint * relief, farB * 0.88);
+            }
+            return floorC;
+          }
+          if (b == 2) return texture2D(uGrassTex, tileUv).rgb;
+          if (b == 3) return texture2D(uRockTex, tileUv * 0.85).rgb;
+          if (b == 4) return texture2D(uSoilTex, tileUv).rgb;
+          if (b == 5) return texture2D(uSandTex, tileUv * 1.15).rgb;
+          if (b == 6) return texture2D(uSandTex, tileUv * 0.9).rgb * vec3(0.66, 0.64, 0.54);
+          return texture2D(uGrassTex, tileUv).rgb;
+        }`,
+      )
+      .replace(
+        '#include <map_fragment>',
+        `vec2 worldUv = clamp((vBiomeWorldPos.xz + uWorldSizeM * 0.5) / uWorldSizeM, 0.0, 1.0);
+        // 4-tap bilinear biome blending (eliminates blocky biome borders)
+        vec2 tc = worldUv * (uBiomeTexSize - 1.0);
+        vec2 tc0 = floor(tc);
+        vec2 f = tc - tc0;
+        vec2 invS = 1.0 / max(vec2(1.0), vec2(uBiomeTexSize));
+        vec2 uv00 = (tc0 + 0.5) * invS;
+        vec2 uv10 = (tc0 + vec2(1.5, 0.5)) * invS;
+        vec2 uv01 = (tc0 + vec2(0.5, 1.5)) * invS;
+        vec2 uv11 = (tc0 + vec2(1.5, 1.5)) * invS;
+
+        vec2 tileUv = vBiomeWorldPos.xz * 0.065;
+        float camDist = length(vBiomeWorldPos - uCameraPos);
+        float elevM = vBiomeWorldPos.y;
+        vec3 c00 = sampleBiomeColor(texture2D(uBiomeMap, uv00).r, tileUv, camDist, elevM, vBiomeWorldNormal);
+        vec3 c10 = sampleBiomeColor(texture2D(uBiomeMap, uv10).r, tileUv, camDist, elevM, vBiomeWorldNormal);
+        vec3 c01 = sampleBiomeColor(texture2D(uBiomeMap, uv01).r, tileUv, camDist, elevM, vBiomeWorldNormal);
+        vec3 c11 = sampleBiomeColor(texture2D(uBiomeMap, uv11).r, tileUv, camDist, elevM, vBiomeWorldNormal);
+        vec3 col = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+
+        // Dual-scale procedural grime detail break-up so large flats never look repetitive
+        vec3 grime = texture2D(uGrimeTex, vBiomeWorldPos.xz * 0.025).rgb;
+        vec3 grimeFine = texture2D(uGrimeTex, vBiomeWorldPos.xz * 0.14).rgb;
+        col *= clamp(mix(vec3(1.0), grime * grimeFine * 1.9, 0.42), vec3(0.65), vec3(1.22));
+
+        // Side-projected cracked cliff rock on steep slopes
+        float slope = 1.0 - clamp(vBiomeWorldNormal.y, 0.0, 1.0);
+        float cliffMask = smoothstep(0.14, 0.34, slope);
+        if (cliffMask > 0.01) {
+          vec3 nAbs = abs(vBiomeWorldNormal);
+          vec2 cliffUv = (nAbs.x > nAbs.z) ? vBiomeWorldPos.zy * 0.036 : vBiomeWorldPos.xy * 0.036;
+          vec3 cliffCol = texture2D(uCliffTex, cliffUv).rgb;
+          col = mix(col, cliffCol, cliffMask);
+        }
+
+        // High-altitude alpine rock & snow dusting
+        float altSpan = max(120.0, uMaxElev - uMinElev);
+        float highNorm = (elevM - uMinElev) / altSpan;
+        float alpineRock = smoothstep(0.76, 0.94, highNorm) * (1.0 - cliffMask * 0.5);
+        if (alpineRock > 0.01 && elevM > 900.0) {
+          col = mix(col, texture2D(uRockTex, tileUv * 0.7).rgb * 1.05, alpineRock * 0.55);
+        }
+        float snowMask = smoothstep(uTreeLineM + 80.0, uTreeLineM + 420.0, elevM) * smoothstep(0.38, 0.12, slope);
+        if (snowMask > 0.01) {
+          col = mix(col, texture2D(uSnowTex, tileUv * 0.9).rgb, snowMask * 0.85);
+        }
+
+        // Moving ground cloud shadow multiply
+        if (uCloudShadowsOn > 0.5) {
+          vec2 cUv = vBiomeWorldPos.xz * uCloudShadowScale + uCloudShadowOffset;
+          float cDen = texture2D(uCloudShadowTex, cUv).r;
+          float cThresh = mix(0.76, 0.24, clamp(uCloudCoverage, 0.0, 1.0));
+          float cMask = smoothstep(cThresh, cThresh + 0.22, cDen);
+          col *= mix(1.0, 0.80, cMask);
+        }
+
+        diffuseColor.rgb *= max(col, vec3(0.03));`,
+      );
+  };
+
+  return mat;
+}

@@ -1,11 +1,16 @@
-<div align="center">
+# Real Terrain Walker PSX
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Walk any real-world location (lat/lon) at 1:1 scale, rendered in a gritty PS1 / early-2000s style.
+Terrain: AWS Terrarium elevation tiles. Ground: Esri imagery (restyled). Features: OpenStreetMap via Overpass.
 
-  <h1>Built with AI Studio</h2>
+## Run locally
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+```
+npm install
+npm run dev      # http://localhost:3000
+npm run build
+npm run lint     # typecheck
+npm test
+```
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
-
-</div>
+No API keys required. Imagery: Esri, Maxar, Earthstar Geographics, USDA, USGS.
