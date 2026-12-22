@@ -473,6 +473,15 @@ export class VegetationSystem {
     this.invalidateRegion(minX, minZ, sizeM, true);
   }
 
+  private waterSdfFn: ((wx: number, wz: number) => number) | null = null;
+  private waterMarginM = 6;
+
+  setWaterExclusion(fn: ((wx: number, wz: number) => number) | null, marginM = 6): void {
+    this.waterSdfFn = fn;
+    this.waterMarginM = marginM;
+    this.invalidateCells();
+  }
+
   removeChunk(key: string): void {
     const prev = this.fields.get(key);
     if (!prev) return;
@@ -581,6 +590,16 @@ export class VegetationSystem {
 
     for (let i = 0; i < instances.length; i++) {
       const inst = instances[i];
+      // Strictly block trees (including wide hanging canopies), bushes, grass & clumps on water and beaches
+      if (this.waterSdfFn) {
+        const sdfDist = this.waterSdfFn(inst.wx, inst.wz);
+        const clearance = inst.isUndergrowth
+          ? Math.max(this.waterMarginM, 4.5)
+          : band === 'mid'
+            ? Math.max(this.waterMarginM, inst.widthM * 0.52 + 4.0)
+            : Math.max(this.waterMarginM, inst.widthM * 0.58 + 3.5);
+        if (sdfDist < clearance) continue;
+      }
       const h = this.sampler.heightAt(inst.wx, inst.wz);
       if (h === null) continue;
       if (h < minY) minY = h;

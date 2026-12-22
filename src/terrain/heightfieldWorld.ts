@@ -1,9 +1,10 @@
 /**
- * Bounded heightfield world renderer built from the exact same 4m GeneratedMapData
- * used by the Map Generator preview:
- * - Chunks the square (up to 7x7 km) with 3 LOD levels & crack-free edge stitching
- * - Registers chunk grids in HeightSampler for exact physics matching
- * - Builds flat lake planes (per-lake level), downhill river ribbons, and optional sea plane
+ * Bounded heightfield world renderer built from the exact same GeneratedMapData
+ * as the Map Generator 3D preview (ZERO OSM):
+ * - Chunks the square (up to 7x7 km) with 3 LOD levels & physics-matched HeightSampler
+ * - Uploads R8 biome mask, RG bank/beach blend map, and blurred RGB regional tint template
+ * - Renders exact shared smooth vector river ribbons (per-vertex width & downhill water level)
+ * - Renders optional flat sea plane and lightweight instanced shoreline reed tufts
  * - Supplies biome-mask-derived ForestField directly to VegetationSystem
  * - Hard border clamping helper for player movement
  */
@@ -11,7 +12,7 @@
 import * as THREE from 'three';
 import type { AppConfig } from '../config';
 import { clamp } from '../core/math';
-import { fbm2D } from '../core/noise';
+import { fbm2D, hash2D } from '../core/noise';
 import type { PsxSharedUniforms } from '../style/psxShaderChunks';
 import type { GroundTextureSet } from '../textures/ground';
 import type { WaterTextureSet } from '../textures/water';
@@ -27,10 +28,16 @@ import {
 import { createBiomeTerrainMaterial } from './biomeTerrainShader';
 import { sampleHeightfieldWorld, transformElevWithSliders } from './heightfield';
 import type { HeightSampler } from './heightSampler';
+import { buildLakesGeometry } from './lakeGeometry';
+import { buildWaterMeshFromSdf } from './waterMeshBuilder';
+import { sampleWaterSdfWorld } from './waterSdf';
+import { indexWaterTiles, sampleWaterTilesWorld } from './waterTiles';
 import {
+  BANK_REEDS,
   BIOME_FOREST,
   BIOME_WATER,
   type GeneratedMapData,
+  type WaterTile,
 } from './mapTypes';
 
 interface ChunkEntry {
@@ -40,17 +47,28 @@ interface ChunkEntry {
   minX: number;
   minZ: number;
   sizeM: number;
+  hasWater: boolean;
   lod: 0 | 1 | 2;
   mesh: THREE.Mesh;
   triangles: number;
 }
 
+interface WaterTileMeshEntry {
+  centerX: number;
+  centerZ: number;
+  mesh: THREE.Mesh;
+}
+
 const TARGET_CHUNK_M = 512;
-const LOD_SEGS: readonly [number, number, number] = [64, 32, 16];
+const LOD_SEGS_DRY: readonly [number, number, number] = [64, 32, 16];
+const LOD_SEGS_WET: readonly [number, number, number] = [128, 64, 16]; // 4 m vertex spacing at LOD 0!
+const WATER_LOD_LIFT: readonly [number, number, number] = [0.0, 0.55, 1.35];
+const MAX_REED_TUFTS = 1600;
 
 export class HeightfieldWorld {
   private readonly group = new THREE.Group();
   private readonly waterGroup = new THREE.Group();
+  private readonly reedGroup = new THREE.Group();
   private readonly borderGroup = new THREE.Group();
   private readonly sampler: HeightSampler;
   private readonly groundTex: GroundTextureSet;
@@ -58,11 +76,16 @@ export class HeightfieldWorld {
   private readonly waterTex: WaterTextureSet;
   private readonly shared: PsxSharedUniforms;
   private readonly chunks: ChunkEntry[] = [];
+  private readonly waterTileMeshes: WaterTileMeshEntry[] = [];
   private readonly waterSamples: Array<{ x: number; y: number; z: number }> = [];
+  private waterTileMap = new Map<number, WaterTile>();
   private map: GeneratedMapData | null = null;
   private biomeTex: THREE.DataTexture | null = null;
+  private bankTex: THREE.DataTexture | null = null;
+  private tintTex: THREE.DataTexture | null = null;
   private terrainMat: THREE.MeshLambertMaterial | null = null;
   private waterMat: THREE.MeshLambertMaterial | null = null;
+  private reedMesh: THREE.InstancedMesh | null = null;
   private seaMesh: THREE.Mesh | null = null;
   private lastLodX = Infinity;
   private lastLodZ = Infinity;
@@ -83,8 +106,9 @@ export class HeightfieldWorld {
     this.shared = shared;
     this.group.name = 'heightfield-world';
     this.waterGroup.name = 'heightfield-water';
+    this.reedGroup.name = 'heightfield-reeds';
     this.borderGroup.name = 'heightfield-border';
-    this.group.add(this.waterGroup, this.borderGroup);
+    this.group.add(this.waterGroup, this.reedGroup, this.borderGroup);
     scene.add(this.group);
   }
 
@@ -108,18 +132,29 @@ export class HeightfieldWorld {
     this.clear();
     this.map = data;
     this.sampler.clear();
+    if (data.waterTileMeta && data.waterTiles && data.waterTiles.length > 0) {
+      this.waterTileMap = indexWaterTiles(data.waterTileMeta, data.waterTiles);
+    } else {
+      this.waterTileMap.clear();
+    }
 
-    // Create biome mask R8 texture (uses preview 256x256 or downsampled 512 for fast GPU upload)
+    // 1. Biome mask R8 texture + Bank/Beach RG texture (downsampled to <= 512 for fast upload)
     const texSize = Math.min(512, data.gridSize);
-    const buf = new Uint8Array(texSize * texSize);
+    const biomeBuf = new Uint8Array(texSize * texSize);
+    const bankBuf = new Uint8Array(texSize * texSize * 2);
     for (let z = 0; z < texSize; z++) {
       const sz = Math.min(data.gridSize - 1, Math.round((z / (texSize - 1)) * (data.gridSize - 1)));
       for (let x = 0; x < texSize; x++) {
         const sx = Math.min(data.gridSize - 1, Math.round((x / (texSize - 1)) * (data.gridSize - 1)));
-        buf[z * texSize + x] = data.biomeMask[sz * data.gridSize + sx];
+        const srcIdx = sz * data.gridSize + sx;
+        const dstIdx = z * texSize + x;
+        biomeBuf[dstIdx] = data.biomeMask[srcIdx];
+        bankBuf[dstIdx * 2] = data.bankMask[srcIdx];
+        bankBuf[dstIdx * 2 + 1] = data.bankWeight[srcIdx];
       }
     }
-    this.biomeTex = new THREE.DataTexture(buf, texSize, texSize, THREE.RedFormat);
+
+    this.biomeTex = new THREE.DataTexture(biomeBuf, texSize, texSize, THREE.RedFormat);
     this.biomeTex.magFilter = THREE.NearestFilter;
     this.biomeTex.minFilter = THREE.NearestFilter;
     this.biomeTex.generateMipmaps = false;
@@ -129,10 +164,41 @@ export class HeightfieldWorld {
     this.biomeTex.wrapT = THREE.ClampToEdgeWrapping;
     this.biomeTex.needsUpdate = true;
 
+    this.bankTex = new THREE.DataTexture(bankBuf, texSize, texSize, THREE.RGFormat);
+    this.bankTex.magFilter = THREE.NearestFilter;
+    this.bankTex.minFilter = THREE.NearestFilter;
+    this.bankTex.generateMipmaps = false;
+    this.bankTex.unpackAlignment = 1;
+    this.bankTex.flipY = false;
+    this.bankTex.wrapS = THREE.ClampToEdgeWrapping;
+    this.bankTex.wrapT = THREE.ClampToEdgeWrapping;
+    this.bankTex.needsUpdate = true;
+
+    // 2. Blurred natural RGB colour template texture (padded RGBA for universal WebGL2 compatibility)
+    const tSize = data.colorTintSize;
+    const tintRgba = new Uint8Array(tSize * tSize * 4);
+    for (let i = 0; i < tSize * tSize; i++) {
+      tintRgba[i * 4] = data.colorTintRgb[i * 3];
+      tintRgba[i * 4 + 1] = data.colorTintRgb[i * 3 + 1];
+      tintRgba[i * 4 + 2] = data.colorTintRgb[i * 3 + 2];
+      tintRgba[i * 4 + 3] = 255;
+    }
+    this.tintTex = new THREE.DataTexture(tintRgba, tSize, tSize, THREE.RGBAFormat);
+    this.tintTex.magFilter = THREE.LinearFilter;
+    this.tintTex.minFilter = THREE.LinearFilter;
+    this.tintTex.generateMipmaps = false;
+    this.tintTex.unpackAlignment = 1;
+    this.tintTex.flipY = false;
+    this.tintTex.wrapS = THREE.ClampToEdgeWrapping;
+    this.tintTex.wrapT = THREE.ClampToEdgeWrapping;
+    this.tintTex.needsUpdate = true;
+
     const scaledMaxElev = transformElevWithSliders(data.maxElev, data.minElev, data.maxElev, data.params);
     this.terrainMat = createBiomeTerrainMaterial(
       this.biomeTex,
       texSize,
+      this.bankTex,
+      this.tintTex,
       this.groundTex,
       this.cliffTex,
       this.shared,
@@ -141,15 +207,17 @@ export class HeightfieldWorld {
       Math.max(data.minElev + 1, scaledMaxElev),
     );
 
-    // Split square world into even chunks (~512 m)
+    // 3. Split square world into even chunks (~512 m), marking chunks that contain water
     const countPerSide = Math.max(2, Math.round(data.sizeM / TARGET_CHUNK_M));
     const chunkSizeM = data.sizeM / countPerSide;
     for (let cz = 0; cz < countPerSide; cz++) {
       for (let cx = 0; cx < countPerSide; cx++) {
         const minX = -data.halfM + cx * chunkSizeM;
         const minZ = -data.halfM + cz * chunkSizeM;
+        const hasWater = this.chunkContainsWater(data, minX, minZ, chunkSizeM);
+        const initSeg = hasWater ? LOD_SEGS_WET[1] : LOD_SEGS_DRY[1];
         const key = `hf:${cx},${cz}`;
-        const built = this.buildChunkMesh(data, key, minX, minZ, chunkSizeM, LOD_SEGS[1]);
+        const built = this.buildChunkMesh(data, minX, minZ, chunkSizeM, initSeg);
         const mesh = new THREE.Mesh(built.geo, this.terrainMat);
         mesh.name = key;
         mesh.receiveShadow = true;
@@ -159,7 +227,7 @@ export class HeightfieldWorld {
           minX,
           minZ,
           sizeM: chunkSizeM,
-          segments: LOD_SEGS[1],
+          segments: initSeg,
           heights: built.heights,
         });
         this.chunks.push({
@@ -169,6 +237,7 @@ export class HeightfieldWorld {
           minX,
           minZ,
           sizeM: chunkSizeM,
+          hasWater,
           lod: 1,
           mesh,
           triangles: (built.geo.index?.count ?? 0) / 3,
@@ -177,7 +246,9 @@ export class HeightfieldWorld {
     }
 
     this.buildWaterMeshes(data);
+    this.buildReedTufts(data);
     this.buildBorderWalls(data);
+    this.updateWaterTileLifts();
     this.recountTris();
     this.lastLodX = Infinity;
     this.lastLodZ = Infinity;
@@ -187,7 +258,6 @@ export class HeightfieldWorld {
 
   private buildChunkMesh(
     data: GeneratedMapData,
-    _key: string,
     minX: number,
     minZ: number,
     sizeM: number,
@@ -232,7 +302,6 @@ export class HeightfieldWorld {
         const i10 = i00 + 1;
         const i01 = i00 + stride;
         const i11 = i01 + 1;
-        // Matches HeightSampler diagonal split verbatim
         indices[ptr++] = i00;
         indices[ptr++] = i01;
         indices[ptr++] = i10;
@@ -249,8 +318,36 @@ export class HeightfieldWorld {
     return { geo, heights };
   }
 
+  private chunkContainsWater(data: GeneratedMapData, minX: number, minZ: number, sizeM: number): boolean {
+    const maxX = minX + sizeM;
+    const maxZ = minZ + sizeM;
+    if (data.waterTiles && data.waterTiles.length > 0) {
+      for (const t of data.waterTiles) {
+        if (t.minX + t.sizeM >= minX && t.minX <= maxX && t.minZ + t.sizeM >= minZ && t.minZ <= maxZ) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (data.waterSdf && data.waterSdfSize >= 8) {
+      const n = data.waterSdfSize;
+      const ix0 = clamp(Math.floor(((minX + data.halfM) / data.sizeM) * (n - 1)), 0, n - 1);
+      const ix1 = clamp(Math.ceil(((maxX + data.halfM) / data.sizeM) * (n - 1)), 0, n - 1);
+      const iz0 = clamp(Math.floor(((minZ + data.halfM) / data.sizeM) * (n - 1)), 0, n - 1);
+      const iz1 = clamp(Math.ceil(((maxZ + data.halfM) / data.sizeM) * (n - 1)), 0, n - 1);
+      for (let iz = iz0; iz <= iz1; iz++) {
+        const row = iz * n;
+        for (let ix = ix0; ix <= ix1; ix++) {
+          if (data.waterSdf[row + ix] <= 4) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private buildWaterMeshes(data: GeneratedMapData): void {
     this.waterSamples.length = 0;
+    this.waterTileMeshes.length = 0;
     this.waterMat = new THREE.MeshLambertMaterial({
       map: this.waterTex.surface,
       color: 0x6ca4c8,
@@ -262,70 +359,64 @@ export class HeightfieldWorld {
       polygonOffsetUnits: -2,
     });
 
-    const surfPos: number[] = [];
-    const surfUv: number[] = [];
-
-    // 1. Flat lakes (each lake gets its own flat level, scaled identically to terrain)
-    for (const lake of data.lakes) {
-      if (lake.points.length < 3) continue;
-      const lvl = transformElevWithSliders(lake.levelM, data.minElev, data.maxElev, data.params);
-      const shapePts = lake.points.map((p) => new THREE.Vector2(p.x, p.z));
-      const tris = THREE.ShapeUtils.triangulateShape(shapePts, []);
-      for (const [a, b, c] of tris) {
-        const pa = shapePts[a];
-        const pb = shapePts[b];
-        const pc = shapePts[c];
-        surfPos.push(pa.x, lvl, pa.y, pc.x, lvl, pc.y, pb.x, lvl, pb.y);
-        surfUv.push(pa.x * 0.04, pa.y * 0.04, pc.x * 0.04, pc.y * 0.04, pb.x * 0.04, pb.y * 0.04);
-      }
-      if (this.waterSamples.length < 64) {
-        const p0 = shapePts[0];
-        this.waterSamples.push({ x: p0.x, y: lvl, z: p0.y });
-      }
-    }
-
-    // 2. Strictly downhill river/stream ribbons
-    for (const r of data.rivers) {
-      const halfW = r.widthM * 0.5;
-      let dist = 0;
-      for (let i = 0; i < r.points.length - 1; i++) {
-        const a = r.points[i];
-        const b = r.points[i + 1];
-        const ay = transformElevWithSliders(a.y, data.minElev, data.maxElev, data.params);
-        const by = transformElevWithSliders(b.y, data.minElev, data.maxElev, data.params);
-        const dx = b.x - a.x;
-        const dz = b.z - a.z;
-        const len = Math.hypot(dx, dz);
-        if (len < 0.5) continue;
-        const nx = (-dz / len) * halfW;
-        const nz = (dx / len) * halfW;
-        const v0 = dist * 0.03;
-        dist += len;
-        const v1 = dist * 0.03;
-        surfPos.push(
-          a.x - nx, ay, a.z - nz,
-          a.x + nx, ay, a.z + nz,
-          b.x - nx, by, b.z - nz,
-          b.x - nx, by, b.z - nz,
-          a.x + nx, ay, a.z + nz,
-          b.x + nx, by, b.z + nz,
+    // Preferred: sparse 4 m water tiles (exact analytic river SDF, low memory, frustum-culled!)
+    if (data.waterTiles && data.waterTiles.length > 0) {
+      for (const tile of data.waterTiles) {
+        const built = buildWaterMeshFromSdf(
+          tile.sdf,
+          tile.level,
+          tile.gridSize,
+          tile.sizeM,
+          0,
+          0.018,
+          0.35,
+          tile.minX,
+          tile.minZ,
         );
-        surfUv.push(0, v0, 1, v0, 0, v1, 0, v1, 1, v0, 1, v1);
-        if (i % 4 === 0 && this.waterSamples.length < 64) {
-          this.waterSamples.push({ x: (a.x + b.x) * 0.5, y: (ay + by) * 0.5, z: (a.z + b.z) * 0.5 });
+        if (!built) continue;
+        const mesh = new THREE.Mesh(built.geometry, this.waterMat);
+        mesh.name = `water-tile:${tile.tx},${tile.tz}`;
+        this.waterGroup.add(mesh);
+        this.waterTileMeshes.push({
+          centerX: tile.minX + tile.sizeM * 0.5,
+          centerZ: tile.minZ + tile.sizeM * 0.5,
+          mesh,
+        });
+        for (const s of built.samples) {
+          if (this.waterSamples.length < 96) this.waterSamples.push(s);
         }
       }
+      return;
     }
 
-    if (surfPos.length > 0) {
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.Float32BufferAttribute(surfPos, 3));
-      geo.setAttribute('uv', new THREE.Float32BufferAttribute(surfUv, 2));
-      geo.computeVertexNormals();
-      this.waterGroup.add(new THREE.Mesh(geo, this.waterMat));
+    // Fallback: single dense unified SDF water surface mesh (older saved maps)
+    if (data.waterSdf && data.waterSdfLevel && data.waterSdfSize >= 8) {
+      const built = buildWaterMeshFromSdf(
+        data.waterSdf,
+        data.waterSdfLevel,
+        data.waterSdfSize,
+        data.sizeM,
+        0,
+        0.018,
+        Math.max(0.8, (data.sizeM / data.waterSdfSize) * 0.2),
+      );
+      if (built) {
+        this.waterGroup.add(new THREE.Mesh(built.geometry, this.waterMat));
+        for (const s of built.samples) {
+          if (this.waterSamples.length < 96) this.waterSamples.push(s);
+        }
+      }
+      return;
     }
 
-    // 3. Optional flat sea plane (when Sea Level slider enabled)
+    // Legacy fallback for older v2/v3 saved maps lacking stored SDF arrays
+    const builtLakes = buildLakesGeometry(data.lakes ?? [], data.sizeM, 0);
+    if (builtLakes) {
+      this.waterGroup.add(new THREE.Mesh(builtLakes.geometry, this.waterMat));
+      for (const s of builtLakes.samples) {
+        if (this.waterSamples.length < 96) this.waterSamples.push(s);
+      }
+    }
     if (data.params.seaLevelEnabled) {
       const seaY = data.minElev + data.params.seaLevelOffsetM;
       const seaGeo = new THREE.PlaneGeometry(data.sizeM, data.sizeM, 1, 1);
@@ -336,10 +427,63 @@ export class HeightfieldWorld {
     }
   }
 
+  private buildReedTufts(data: GeneratedMapData): void {
+    // Scatter lightweight low-poly reed tufts along calm shallow BANK_REEDS cells
+    const candidates: Array<{ x: number; y: number; z: number; s: number; r: number }> = [];
+    const step = Math.max(2, Math.floor(data.gridSize / 160));
+    const half = data.halfM;
+
+    for (let iz = 1; iz < data.gridSize - 1; iz += step) {
+      const wz = -half + (iz / (data.gridSize - 1)) * data.sizeM;
+      const row = iz * data.gridSize;
+      for (let ix = 1; ix < data.gridSize - 1; ix += step) {
+        const idx = row + ix;
+        if (data.bankMask[idx] !== BANK_REEDS || data.bankWeight[idx] < 140) continue;
+        const n = hash2D(ix, iz, 9137);
+        if (n < 0.35) continue;
+        const wx = -half + (ix / (data.gridSize - 1)) * data.sizeM + (n - 0.5) * 4;
+        const y = data.heights[idx];
+        candidates.push({
+          x: wx,
+          y,
+          z: wz + (hash2D(ix + 7, iz + 3, 9151) - 0.5) * 4,
+          s: 0.75 + hash2D(ix, iz + 11, 9161) * 0.85,
+          r: hash2D(ix + 5, iz, 9173) * Math.PI * 2,
+        });
+        if (candidates.length >= MAX_REED_TUFTS) break;
+      }
+      if (candidates.length >= MAX_REED_TUFTS) break;
+    }
+
+    if (candidates.length === 0) return;
+
+    // Two crossed thin vertical blades per tuft (12 tris total -> super fast PS1 silhouette)
+    const bladeGeo = new THREE.PlaneGeometry(0.9, 1.5, 1, 1);
+    bladeGeo.translate(0, 0.72, 0);
+    const bladeMat = new THREE.MeshLambertMaterial({
+      color: 0x7a8a44,
+      side: THREE.DoubleSide,
+    });
+    this.reedMesh = new THREE.InstancedMesh(bladeGeo, bladeMat, candidates.length * 2);
+    const dummy = new THREE.Object3D();
+    let ptr = 0;
+    for (const c of candidates) {
+      dummy.position.set(c.x, c.y, c.z);
+      dummy.scale.set(c.s, c.s, c.s);
+      dummy.rotation.set(0, c.r, 0);
+      dummy.updateMatrix();
+      this.reedMesh.setMatrixAt(ptr++, dummy.matrix);
+      dummy.rotation.set(0, c.r + Math.PI * 0.5, 0);
+      dummy.updateMatrix();
+      this.reedMesh.setMatrixAt(ptr++, dummy.matrix);
+    }
+    this.reedMesh.instanceMatrix.needsUpdate = true;
+    this.reedGroup.add(this.reedMesh);
+  }
+
   private buildBorderWalls(data: GeneratedMapData): void {
-    // Subtle dark edge skirt around the hard square world boundary so no sky shows beneath
     const skirtMat = new THREE.MeshBasicMaterial({ color: 0x161410, side: THREE.DoubleSide });
-    const h = 120;
+    const h = 140;
     const half = data.halfM;
     const addSide = (w: number, x: number, z: number, ry: number) => {
       const g = new THREE.PlaneGeometry(w, h);
@@ -371,8 +515,24 @@ export class HeightfieldWorld {
         const sx = Math.min(data.gridSize - 1, Math.round((x / (n - 1)) * (data.gridSize - 1)));
         const idx = z * n + x;
         const b = data.biomeMask[sz * data.gridSize + sx];
+        const wSurf = data.activeWaterSurface[sz * data.gridSize + sx];
         const elev = sampleHeightfieldWorld(data.heights, data.gridSize, data.sizeM, wx, wz);
-        if (b === BIOME_WATER || elev >= treeLineM) continue;
+        const sdfD =
+          data.waterTileMeta && this.waterTileMap.size > 0
+            ? sampleWaterTilesWorld(data.waterTileMeta, this.waterTileMap, wx, wz)
+            : data.waterSdf && data.waterSdfSize >= 8
+              ? sampleWaterSdfWorld(data.waterSdf, data.waterSdfSize, data.sizeM, wx, wz)
+              : Infinity;
+        // Never spawn forest cells inside water, on beaches, or within canopy overhang margin
+        if (
+          b === BIOME_WATER ||
+          !Number.isNaN(wSurf) ||
+          sdfD < 10 ||
+          data.bankWeight[sz * data.gridSize + sx] > 90 ||
+          elev >= treeLineM
+        ) {
+          continue;
+        }
 
         const noise = fbm2D(wx * 0.004, wz * 0.004, 3, 5119);
         if (b === BIOME_FOREST) {
@@ -405,7 +565,7 @@ export class HeightfieldWorld {
   update(playerX: number, playerZ: number, dt: number): void {
     if (!this.map) return;
     if (this.waterMat?.map) {
-      this.waterMat.map.offset.y = (this.waterMat.map.offset.y - dt * 0.09) % 1;
+      this.waterMat.map.offset.y = (this.waterMat.map.offset.y - dt * 0.12) % 1;
     }
 
     if (Math.hypot(playerX - this.lastLodX, playerZ - this.lastLodZ) < 120) return;
@@ -417,8 +577,8 @@ export class HeightfieldWorld {
       const dist = Math.hypot(c.minX + c.sizeM * 0.5 - playerX, c.minZ + c.sizeM * 0.5 - playerZ);
       const targetLod: 0 | 1 | 2 = dist < 950 ? 0 : dist < 2100 ? 1 : 2;
       if (targetLod === c.lod) continue;
-      const seg = LOD_SEGS[targetLod];
-      const built = this.buildChunkMesh(this.map, c.key, c.minX, c.minZ, c.sizeM, seg);
+      const seg = c.hasWater ? LOD_SEGS_WET[targetLod] : LOD_SEGS_DRY[targetLod];
+      const built = this.buildChunkMesh(this.map, c.minX, c.minZ, c.sizeM, seg);
       c.mesh.geometry.dispose();
       c.mesh.geometry = built.geo;
       c.lod = targetLod;
@@ -431,8 +591,27 @@ export class HeightfieldWorld {
         segments: seg,
         heights: built.heights,
       });
+      this.updateWaterTileLifts();
       this.recountTris();
       break;
+    }
+  }
+
+  /** Lifts distant water tile meshes slightly when overlapping low-LOD terrain spans narrow creeks. */
+  private updateWaterTileLifts(): void {
+    if (this.waterTileMeshes.length === 0 || this.chunks.length === 0) return;
+    for (const wt of this.waterTileMeshes) {
+      let chunkLod: 0 | 1 | 2 = 2;
+      for (const c of this.chunks) {
+        if (
+          wt.centerX >= c.minX && wt.centerX <= c.minX + c.sizeM &&
+          wt.centerZ >= c.minZ && wt.centerZ <= c.minZ + c.sizeM
+        ) {
+          chunkLod = c.lod;
+          break;
+        }
+      }
+      wt.mesh.position.y = WATER_LOD_LIFT[chunkLod];
     }
   }
 
@@ -441,6 +620,31 @@ export class HeightfieldWorld {
     const pad = 3;
     pos.x = clamp(pos.x, -this.map.halfM + pad, this.map.halfM - pad);
     pos.z = clamp(pos.z, -this.map.halfM + pad, this.map.halfM - pad);
+  }
+
+  /** Returns signed distance in metres to nearest water (<0 inside, >0 on land). */
+  getWaterSignedDistance(wx: number, wz: number): number {
+    if (!this.map) return Infinity;
+    const d = this.map;
+    if (d.waterTileMeta && this.waterTileMap.size > 0) {
+      const sd = sampleWaterTilesWorld(d.waterTileMeta, this.waterTileMap, wx, wz);
+      const gx = clamp(Math.round(((wx + d.halfM) / d.sizeM) * (d.gridSize - 1)), 0, d.gridSize - 1);
+      const gz = clamp(Math.round(((wz + d.halfM) / d.sizeM) * (d.gridSize - 1)), 0, d.gridSize - 1);
+      if (d.bankWeight[gz * d.gridSize + gx] > 105) return Math.min(sd, -1);
+      return sd;
+    }
+    if (d.waterSdf && d.waterSdfSize >= 8) {
+      const sd = sampleWaterSdfWorld(d.waterSdf, d.waterSdfSize, d.sizeM, wx, wz);
+      // Treat strong bank/beach zones as non-vegetated too
+      const gx = clamp(Math.round(((wx + d.halfM) / d.sizeM) * (d.gridSize - 1)), 0, d.gridSize - 1);
+      const gz = clamp(Math.round(((wz + d.halfM) / d.sizeM) * (d.gridSize - 1)), 0, d.gridSize - 1);
+      if (d.bankWeight[gz * d.gridSize + gx] > 105) return Math.min(sd, -1);
+      return sd;
+    }
+    const gx = clamp(Math.round(((wx + d.halfM) / d.sizeM) * (d.gridSize - 1)), 0, d.gridSize - 1);
+    const gz = clamp(Math.round(((wz + d.halfM) / d.sizeM) * (d.gridSize - 1)), 0, d.gridSize - 1);
+    const idx = gz * d.gridSize + gx;
+    return !Number.isNaN(d.activeWaterSurface[idx]) || d.bankWeight[idx] > 105 ? -10 : Infinity;
   }
 
   getWaterSamples(): ReadonlyArray<{ x: number; y: number; z: number }> {
@@ -460,9 +664,17 @@ export class HeightfieldWorld {
       this.sampler.unregister(c.key);
     }
     this.chunks.length = 0;
+    this.waterTileMeshes.length = 0;
+    this.waterTileMap.clear();
     while (this.waterGroup.children.length > 0) {
       const obj = this.waterGroup.children.pop()!;
       if ((obj as THREE.Mesh).geometry) (obj as THREE.Mesh).geometry.dispose();
+    }
+    if (this.reedMesh) {
+      this.reedGroup.remove(this.reedMesh);
+      this.reedMesh.geometry.dispose();
+      (this.reedMesh.material as THREE.Material).dispose();
+      this.reedMesh = null;
     }
     while (this.borderGroup.children.length > 0) {
       const obj = this.borderGroup.children.pop()!;
@@ -476,6 +688,10 @@ export class HeightfieldWorld {
     this.waterMat = null;
     this.biomeTex?.dispose();
     this.biomeTex = null;
+    this.bankTex?.dispose();
+    this.bankTex = null;
+    this.tintTex?.dispose();
+    this.tintTex = null;
     this.map = null;
     this.totalTris = 0;
   }

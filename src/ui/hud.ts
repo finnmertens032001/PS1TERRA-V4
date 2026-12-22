@@ -17,7 +17,6 @@ export interface HudCallbacks {
   onToggleFps: () => void;
   onToggleTuning: () => void;
   onCycleShadows: () => void;
-  onToggleCarve: () => void;
   onToggleHeadBob: () => void;
   onToggleAutoQuality: () => void;
   onResetQuality: () => void;
@@ -29,8 +28,6 @@ export interface HudCallbacks {
   onAudioToggle: () => void;
   onAudioVolume: (vol: number) => void;
   onToggleNaturalize: () => void;
-  onToggleRoads3d: () => void;
-  onToggleBuildings3d: () => void;
   onReturnToMenu?: () => void;
 }
 
@@ -52,10 +49,7 @@ export class HudOverlay {
   private readonly modeBtn: HTMLButtonElement;
   private readonly snapBtn: HTMLButtonElement;
   private readonly shadowBtn: HTMLButtonElement;
-  private readonly carveBtn: HTMLButtonElement;
   private readonly natBtn: HTMLButtonElement;
-  private readonly roadsBtn: HTMLButtonElement;
-  private readonly bldsBtn: HTMLButtonElement;
   private readonly bobBtn: HTMLButtonElement;
   private readonly audioBtn: HTMLButtonElement;
   private readonly debugBtn: HTMLButtonElement;
@@ -176,10 +170,7 @@ export class HudOverlay {
     this.modeBtn = this.makeBtn('Mode: Terrain [M]', 'Switch between real terrain and diorama', cb.onToggleMode);
     this.snapBtn = this.makeBtn('Snap: OFF [V]', 'Toggle PS1 vertex snapping and affine warping', cb.onToggleSnapAffine);
     this.shadowBtn = this.makeBtn('Shd: BLOB', 'Cycle shadows OFF / BLOB / REAL', cb.onCycleShadows);
-    this.carveBtn = this.makeBtn('Carve: OFF', 'Toggle OSM river canyon carving', cb.onToggleCarve);
     this.natBtn = this.makeBtn('Nat: ON [G]', 'Toggle artificial/cloud removal from satellite tiles', cb.onToggleNaturalize);
-    this.roadsBtn = this.makeBtn('Rds: OFF', 'Toggle 3D paved OSM roads and street lamps', cb.onToggleRoads3d);
-    this.bldsBtn = this.makeBtn('Bld: OFF', 'Toggle 3D OSM buildings and chimney smoke', cb.onToggleBuildings3d);
     this.bobBtn = this.makeBtn('Bob: ON', 'Toggle walking head-bob', cb.onToggleHeadBob);
     this.audioBtn = this.makeBtn('Snd: ON [N]', 'Mute or unmute ambient audio', cb.onAudioToggle);
     this.debugBtn = this.makeBtn('Tiles [T]', 'Toggle elevation and imagery tile inspector', cb.onToggleDebug);
@@ -188,7 +179,7 @@ export class HudOverlay {
     const resetQBtn = this.makeBtn('Reset Q', 'Reset quality fallback', cb.onResetQuality);
     const fpsBtn = this.makeBtn('FPS [O]', 'Toggle FPS readout', cb.onToggleFps);
     btnRow.append(
-      this.modeBtn, this.snapBtn, this.shadowBtn, this.carveBtn, this.natBtn, this.roadsBtn, this.bldsBtn,
+      this.modeBtn, this.snapBtn, this.shadowBtn, this.natBtn,
       this.bobBtn, this.audioBtn, this.debugBtn, tuneBtn, this.qualityBtn, resetQBtn, fpsBtn,
     );
 
@@ -336,21 +327,9 @@ export class HudOverlay {
     this.shadowBtn.textContent = `Shd: ${mode}`;
     this.shadowBtn.classList.toggle('text-[#e8be78]', mode !== 'OFF');
   }
-  setCarveLabel(on: boolean): void {
-    this.carveBtn.textContent = on ? 'Carve: ON' : 'Carve: OFF';
-    this.carveBtn.classList.toggle('text-[#e8be78]', on);
-  }
   setNaturalizeLabel(on: boolean): void {
     this.natBtn.textContent = on ? 'Nat: ON [G]' : 'Nat: OFF [G]';
     this.natBtn.classList.toggle('text-[#e8be78]', on);
-  }
-  setRoads3dLabel(on: boolean): void {
-    this.roadsBtn.textContent = on ? 'Rds: ON' : 'Rds: OFF';
-    this.roadsBtn.classList.toggle('text-[#e8be78]', on);
-  }
-  setBuildings3dLabel(on: boolean): void {
-    this.bldsBtn.textContent = on ? 'Bld: ON' : 'Bld: OFF';
-    this.bldsBtn.classList.toggle('text-[#e8be78]', on);
   }
   setBobLabel(on: boolean): void {
     this.bobBtn.textContent = on ? 'Bob: ON' : 'Bob: OFF';

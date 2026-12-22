@@ -1,7 +1,9 @@
 /**
- * Procedural PS1 ground material driven strictly by the biome mask, slope, and altitude.
- * NEVER samples or displays satellite imagery.
- * Samples a 2x2 neighborhood of the biome mask texture for soft blends between biomes.
+ * Procedural PS1 ground material driven strictly by:
+ * - Biome mask (4-tap bilinear blend, zero satellite imagery displayed)
+ * - Filtered, heavily blurred regional natural colour tint template
+ * - Smooth beaches & banks (gravel, sand, mud, rock, reeds) blended by RG bank map
+ * - Slope cliffs, altitude snow/rock, and moving cloud shadows
  */
 
 import * as THREE from 'three';
@@ -11,6 +13,8 @@ import type { GroundTextureSet } from '../textures/ground';
 export function createBiomeTerrainMaterial(
   biomeTex: THREE.DataTexture,
   biomeTexSize: number,
+  bankTex: THREE.DataTexture,
+  tintTex: THREE.DataTexture,
   ground: GroundTextureSet,
   cliffMap: THREE.Texture,
   shared: PsxSharedUniforms,
@@ -23,10 +27,12 @@ export function createBiomeTerrainMaterial(
     flatShading: false,
   });
 
-  mat.customProgramCacheKey = () => 'psx-biome-terrain-v1';
+  mat.customProgramCacheKey = () => 'psx-biome-terrain-v2';
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uBiomeMap = { value: biomeTex };
     shader.uniforms.uBiomeTexSize = { value: biomeTexSize };
+    shader.uniforms.uBankMap = { value: bankTex };
+    shader.uniforms.uTintMap = { value: tintTex };
     shader.uniforms.uWorldSizeM = { value: worldSizeM };
     shader.uniforms.uMinElev = { value: minElev };
     shader.uniforms.uMaxElev = { value: maxElev };
@@ -36,6 +42,8 @@ export function createBiomeTerrainMaterial(
     shader.uniforms.uRockTex = { value: ground.rock };
     shader.uniforms.uSoilTex = { value: ground.dirt };
     shader.uniforms.uSandTex = { value: ground.sand };
+    shader.uniforms.uGravelTex = { value: ground.gravel };
+    shader.uniforms.uMudTex = { value: ground.mud };
     shader.uniforms.uGrimeTex = { value: ground.grimeOverlay };
     shader.uniforms.uCliffTex = { value: cliffMap };
     shader.uniforms.uSnowTex = { value: ground.snow };
@@ -78,6 +86,8 @@ export function createBiomeTerrainMaterial(
         `#include <common>
         uniform sampler2D uBiomeMap;
         uniform float uBiomeTexSize;
+        uniform sampler2D uBankMap;
+        uniform sampler2D uTintMap;
         uniform float uWorldSizeM;
         uniform float uMinElev;
         uniform float uMaxElev;
@@ -87,6 +97,8 @@ export function createBiomeTerrainMaterial(
         uniform sampler2D uRockTex;
         uniform sampler2D uSoilTex;
         uniform sampler2D uSandTex;
+        uniform sampler2D uGravelTex;
+        uniform sampler2D uMudTex;
         uniform sampler2D uGrimeTex;
         uniform sampler2D uCliffTex;
         uniform sampler2D uSnowTex;
@@ -103,7 +115,6 @@ export function createBiomeTerrainMaterial(
         vec3 sampleBiomeColor(float code, vec2 tileUv, float camDist, float elevM, vec3 wNorm) {
           int b = int(floor(code * 255.0 + 0.5));
           if (b == 1) {
-            // Forest floor near + canopy crown relief far
             vec3 floorC = texture2D(uForestTex, tileUv * 1.1).rgb * 0.9;
             float farB = smoothstep(220.0, 720.0, camDist);
             if (farB > 0.01) {
@@ -119,14 +130,27 @@ export function createBiomeTerrainMaterial(
           if (b == 3) return texture2D(uRockTex, tileUv * 0.85).rgb;
           if (b == 4) return texture2D(uSoilTex, tileUv).rgb;
           if (b == 5) return texture2D(uSandTex, tileUv * 1.15).rgb;
-          if (b == 6) return texture2D(uSandTex, tileUv * 0.9).rgb * vec3(0.66, 0.64, 0.54);
           return texture2D(uGrassTex, tileUv).rgb;
+        }
+
+        vec3 sampleBankColor(float code, vec2 tileUv) {
+          int k = int(floor(code * 255.0 + 0.5));
+          if (k == 1) return texture2D(uGravelTex, tileUv * 1.35).rgb;           // gravel (fast mountain water)
+          if (k == 2) return texture2D(uSandTex, tileUv * 1.15).rgb;             // sand (slow flat water)
+          if (k == 3) return texture2D(uMudTex, tileUv * 1.05).rgb;              // mud (slow flat inland)
+          if (k == 4) return texture2D(uRockTex, tileUv * 0.9).rgb * 0.88;       // rock (steep bank)
+          if (k == 5) {                                                          // reeds (calm shallows)
+            vec3 g = texture2D(uGrassTex, tileUv * 1.3).rgb;
+            vec3 m = texture2D(uMudTex, tileUv * 1.0).rgb;
+            return mix(m, g * vec3(0.95, 1.06, 0.72), 0.62);
+          }
+          return texture2D(uSandTex, tileUv).rgb;
         }`,
       )
       .replace(
         '#include <map_fragment>',
         `vec2 worldUv = clamp((vBiomeWorldPos.xz + uWorldSizeM * 0.5) / uWorldSizeM, 0.0, 1.0);
-        // 4-tap bilinear biome blending (eliminates blocky biome borders)
+        // 4-tap bilinear biome blending
         vec2 tc = worldUv * (uBiomeTexSize - 1.0);
         vec2 tc0 = floor(tc);
         vec2 f = tc - tc0;
@@ -145,10 +169,32 @@ export function createBiomeTerrainMaterial(
         vec3 c11 = sampleBiomeColor(texture2D(uBiomeMap, uv11).r, tileUv, camDist, elevM, vBiomeWorldNormal);
         vec3 col = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 
-        // Dual-scale procedural grime detail break-up so large flats never look repetitive
+        // Subtle regional colour template tint (heavily blurred — never displays raw imagery)
+        vec3 regTint = texture2D(uTintMap, worldUv).rgb;
+        float tLum = max(0.08, dot(regTint, vec3(0.299, 0.587, 0.114)));
+        vec3 chromaTint = clamp(regTint / tLum, vec3(0.72), vec3(1.28));
+        col *= mix(vec3(1.0), chromaTint, 0.36);
+
+        // Dual-scale procedural grime detail break-up
         vec3 grime = texture2D(uGrimeTex, vBiomeWorldPos.xz * 0.025).rgb;
         vec3 grimeFine = texture2D(uGrimeTex, vBiomeWorldPos.xz * 0.14).rgb;
-        col *= clamp(mix(vec3(1.0), grime * grimeFine * 1.9, 0.42), vec3(0.65), vec3(1.22));
+        col *= clamp(mix(vec3(1.0), grime * grimeFine * 1.9, 0.40), vec3(0.65), vec3(1.22));
+
+        // Smooth beaches & banks (gravel, sand, mud, rock, reeds)
+        vec2 bk00 = texture2D(uBankMap, uv00).rg;
+        vec2 bk10 = texture2D(uBankMap, uv10).rg;
+        vec2 bk01 = texture2D(uBankMap, uv01).rg;
+        vec2 bk11 = texture2D(uBankMap, uv11).rg;
+        float bW = mix(mix(bk00.g, bk10.g, f.x), mix(bk01.g, bk11.g, f.x), f.y);
+        if (bW > 0.01) {
+          float bCode = bk00.r;
+          float bestW = bk00.g;
+          if (bk10.g > bestW) { bestW = bk10.g; bCode = bk10.r; }
+          if (bk01.g > bestW) { bestW = bk01.g; bCode = bk01.r; }
+          if (bk11.g > bestW) { bestW = bk11.g; bCode = bk11.r; }
+          vec3 bCol = sampleBankColor(bCode, tileUv);
+          col = mix(col, bCol, clamp(bW, 0.0, 1.0));
+        }
 
         // Side-projected cracked cliff rock on steep slopes
         float slope = 1.0 - clamp(vBiomeWorldNormal.y, 0.0, 1.0);

@@ -1,6 +1,6 @@
 /**
- * IndexedDB saved map store plus JSON/base64 .psxmap export & import.
- * Stores coordinates, slider values, and generated heightfield/biome/water data.
+ * IndexedDB saved map store plus JSON/base64 .psxmap export & import (v3, includes user water edits).
+ * Backward-compatible reading of v2 saved maps (defaults waterEdits/lakes to []).
  */
 
 import type { GeneratedMapData, MapPreviewData, SavedMapMeta } from '../terrain/mapTypes';
@@ -87,7 +87,16 @@ export async function loadMapFromDb(id: string): Promise<{ meta: SavedMapMeta; d
       tx.oncomplete = () => {
         const meta = metaReq.result as SavedMapMeta | undefined;
         const data = dataReq.result as GeneratedMapData | undefined;
-        resolve(meta && data ? { meta, data } : null);
+        if (meta && data && data.colorTintRgb && data.bankMask && data.bankWeight) {
+          data.lakes = data.lakes ?? [];
+          data.waterEdits = data.waterEdits ?? [];
+          data.riverOverrides = data.riverOverrides ?? {};
+          data.preview.lakes = data.preview.lakes ?? [];
+          data.preview.editMetas = data.preview.editMetas ?? [];
+          resolve({ meta, data });
+        } else {
+          resolve(null);
+        }
       };
       tx.onerror = () => resolve(null);
     } catch {
@@ -137,8 +146,54 @@ function b64ToF32(b64: string): Float32Array {
   return new Float32Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 4));
 }
 
-interface ExportedMapFile {
-  format: 'psx-terrain-map-v1';
+interface SerializedLake {
+  editId: string;
+  type: 'fillLake' | 'pond';
+  levelM: number;
+  outline: Array<{ x: number; z: number }>;
+  maskBounds?: { minX: number; minZ: number; sizeM: number; gridSize: number };
+  maskB64?: string;
+  overflowPoint?: { x: number; z: number };
+}
+
+function serializeLakes(lakes: GeneratedMapData['lakes']): SerializedLake[] {
+  return lakes.map((l) => ({
+    editId: l.editId,
+    type: l.type,
+    levelM: l.levelM,
+    outline: l.outline,
+    maskBounds: l.maskBounds,
+    maskB64: l.mask ? u8ToB64(l.mask) : undefined,
+    overflowPoint: l.overflowPoint,
+  }));
+}
+
+function deserializeLakes(arr: SerializedLake[] | undefined): GeneratedMapData['lakes'] {
+  if (!Array.isArray(arr)) return [];
+  return arr.map((l) => ({
+    editId: l.editId,
+    type: l.type,
+    levelM: l.levelM,
+    outline: l.outline ?? [],
+    maskBounds: l.maskBounds,
+    mask: l.maskB64 ? base64ToBytes(l.maskB64) : undefined,
+    overflowPoint: l.overflowPoint,
+  }));
+}
+
+interface SerializedWaterTile {
+  tx: number;
+  tz: number;
+  minX: number;
+  minZ: number;
+  sizeM: number;
+  gridSize: number;
+  sdf: string;
+  level: string;
+}
+
+interface ExportedMapFileV3 {
+  format: 'psx-terrain-map-v3' | 'psx-terrain-map-v2';
   meta: SavedMapMeta;
   data: {
     params: GeneratedMapData['params'];
@@ -151,28 +206,47 @@ interface ExportedMapFile {
     originalHeights: string;
     heights: string;
     waterDepth: string;
-    waterSurface: string;
     activeWaterSurface: string;
+    waterSdfSize?: number;
+    waterSdf?: string;
+    waterSdfLevel?: string;
+    waterTileMeta?: GeneratedMapData['waterTileMeta'];
+    waterTiles?: SerializedWaterTile[];
     biomeMask: string;
-    lakes: GeneratedMapData['lakes'];
+    bankMask: string;
+    bankWeight: string;
+    colorTintSize: number;
+    colorTintRgb: string;
     rivers: GeneratedMapData['rivers'];
-    osmWaterCount: number;
+    lakes?: SerializedLake[];
+    waterEdits?: GeneratedMapData['waterEdits'];
+    riverOverrides?: GeneratedMapData['riverOverrides'];
     preview: {
       gridSize: number;
       sizeM: number;
       minElev: number;
       maxElev: number;
-      originalHeights: string;
-      waterDepth: string;
+      heights: string;
       waterSurface: string;
+      waterSdf?: string;
+      waterSdfLevel?: string;
       biomeMask: string;
+      bankMask: string;
+      bankWeight: string;
+      colorTintRgb: string;
+      rivers: GeneratedMapData['rivers'];
+      lakes?: SerializedLake[];
+      editMetas?: GeneratedMapData['preview']['editMetas'];
+      seaLevelY: number | null;
     };
   };
 }
 
 export function serializeMapToBlob(meta: SavedMapMeta, data: GeneratedMapData): Blob {
-  const payload: ExportedMapFile = {
-    format: 'psx-terrain-map-v1',
+  const sLakes = serializeLakes(data.lakes ?? []);
+  const pLakes = serializeLakes(data.preview.lakes ?? []);
+  const payload: ExportedMapFileV3 = {
+    format: 'psx-terrain-map-v3',
     meta,
     data: {
       params: data.params,
@@ -185,21 +259,47 @@ export function serializeMapToBlob(meta: SavedMapMeta, data: GeneratedMapData): 
       originalHeights: f32ToB64(data.originalHeights),
       heights: f32ToB64(data.heights),
       waterDepth: f32ToB64(data.waterDepth),
-      waterSurface: f32ToB64(data.waterSurface),
       activeWaterSurface: f32ToB64(data.activeWaterSurface),
+      waterSdfSize: data.waterSdfSize,
+      waterSdf: data.waterSdf ? f32ToB64(data.waterSdf) : undefined,
+      waterSdfLevel: data.waterSdfLevel ? f32ToB64(data.waterSdfLevel) : undefined,
+      waterTileMeta: data.waterTileMeta,
+      waterTiles: data.waterTiles?.map((t) => ({
+        tx: t.tx,
+        tz: t.tz,
+        minX: t.minX,
+        minZ: t.minZ,
+        sizeM: t.sizeM,
+        gridSize: t.gridSize,
+        sdf: f32ToB64(t.sdf),
+        level: f32ToB64(t.level),
+      })),
       biomeMask: u8ToB64(data.biomeMask),
-      lakes: data.lakes,
+      bankMask: u8ToB64(data.bankMask),
+      bankWeight: u8ToB64(data.bankWeight),
+      colorTintSize: data.colorTintSize,
+      colorTintRgb: u8ToB64(data.colorTintRgb),
       rivers: data.rivers,
-      osmWaterCount: data.osmWaterCount,
+      lakes: sLakes,
+      waterEdits: data.waterEdits ?? [],
+      riverOverrides: data.riverOverrides ?? {},
       preview: {
         gridSize: data.preview.gridSize,
         sizeM: data.preview.sizeM,
         minElev: data.preview.minElev,
         maxElev: data.preview.maxElev,
-        originalHeights: f32ToB64(data.preview.originalHeights),
-        waterDepth: f32ToB64(data.preview.waterDepth),
+        heights: f32ToB64(data.preview.heights),
         waterSurface: f32ToB64(data.preview.waterSurface),
+        waterSdf: data.preview.waterSdf ? f32ToB64(data.preview.waterSdf) : undefined,
+        waterSdfLevel: data.preview.waterSdfLevel ? f32ToB64(data.preview.waterSdfLevel) : undefined,
         biomeMask: u8ToB64(data.preview.biomeMask),
+        bankMask: u8ToB64(data.preview.bankMask),
+        bankWeight: f32ToB64(data.preview.bankWeight),
+        colorTintRgb: u8ToB64(data.preview.colorTintRgb),
+        rivers: data.preview.rivers,
+        lakes: pLakes,
+        editMetas: data.preview.editMetas ?? [],
+        seaLevelY: data.preview.seaLevelY,
       },
     },
   };
@@ -221,9 +321,14 @@ export function triggerMapDownload(meta: SavedMapMeta, data: GeneratedMapData): 
 
 export async function importMapFile(file: File): Promise<SavedMapMeta> {
   const text = await file.text();
-  const parsed = JSON.parse(text) as ExportedMapFile;
-  if (!parsed || parsed.format !== 'psx-terrain-map-v1' || !parsed.meta || !parsed.data) {
-    throw new Error('Invalid .psxmap file format');
+  const parsed = JSON.parse(text) as ExportedMapFileV3;
+  if (
+    !parsed ||
+    (parsed.format !== 'psx-terrain-map-v3' && parsed.format !== 'psx-terrain-map-v2') ||
+    !parsed.meta ||
+    !parsed.data
+  ) {
+    throw new Error('Invalid or outdated .psxmap file format');
   }
   const p = parsed.data.preview;
   const preview: MapPreviewData = {
@@ -231,13 +336,25 @@ export async function importMapFile(file: File): Promise<SavedMapMeta> {
     sizeM: p.sizeM,
     minElev: p.minElev,
     maxElev: p.maxElev,
-    originalHeights: b64ToF32(p.originalHeights),
-    waterDepth: b64ToF32(p.waterDepth),
+    heights: b64ToF32(p.heights),
     waterSurface: b64ToF32(p.waterSurface),
+    waterSdf: p.waterSdf ? b64ToF32(p.waterSdf) : new Float32Array(p.gridSize * p.gridSize).fill(1e6),
+    waterSdfLevel: p.waterSdfLevel ? b64ToF32(p.waterSdfLevel) : new Float32Array(p.gridSize * p.gridSize).fill(NaN),
     biomeMask: base64ToBytes(p.biomeMask),
+    bankMask: base64ToBytes(p.bankMask),
+    bankWeight: b64ToF32(p.bankWeight),
+    colorTintRgb: base64ToBytes(p.colorTintRgb),
+    rivers: p.rivers ?? [],
+    lakes: deserializeLakes(p.lakes),
+    editMetas: p.editMetas ?? [],
+    seaLevelY: p.seaLevelY ?? null,
   };
   const data: GeneratedMapData = {
-    params: parsed.data.params,
+    params: {
+      ...parsed.data.params,
+      mainRiverWidthM: parsed.data.params.mainRiverWidthM ?? 400,
+      matchRealWidth: parsed.data.params.matchRealWidth ?? true,
+    },
     sizeM: parsed.data.sizeM,
     halfM: parsed.data.halfM,
     gridSize: parsed.data.gridSize,
@@ -247,13 +364,31 @@ export async function importMapFile(file: File): Promise<SavedMapMeta> {
     originalHeights: b64ToF32(parsed.data.originalHeights),
     heights: b64ToF32(parsed.data.heights),
     waterDepth: b64ToF32(parsed.data.waterDepth),
-    waterSurface: b64ToF32(parsed.data.waterSurface),
     activeWaterSurface: b64ToF32(parsed.data.activeWaterSurface),
+    waterSdfSize: parsed.data.waterSdfSize ?? 0,
+    waterSdf: parsed.data.waterSdf ? b64ToF32(parsed.data.waterSdf) : new Float32Array(0),
+    waterSdfLevel: parsed.data.waterSdfLevel ? b64ToF32(parsed.data.waterSdfLevel) : new Float32Array(0),
+    waterTileMeta: parsed.data.waterTileMeta,
+    waterTiles: parsed.data.waterTiles?.map((t) => ({
+      tx: t.tx,
+      tz: t.tz,
+      minX: t.minX,
+      minZ: t.minZ,
+      sizeM: t.sizeM,
+      gridSize: t.gridSize,
+      sdf: b64ToF32(t.sdf),
+      level: b64ToF32(t.level),
+    })),
     biomeMask: base64ToBytes(parsed.data.biomeMask),
-    lakes: parsed.data.lakes ?? [],
+    bankMask: base64ToBytes(parsed.data.bankMask),
+    bankWeight: base64ToBytes(parsed.data.bankWeight),
+    colorTintSize: parsed.data.colorTintSize,
+    colorTintRgb: base64ToBytes(parsed.data.colorTintRgb),
     rivers: parsed.data.rivers ?? [],
+    lakes: deserializeLakes(parsed.data.lakes),
+    waterEdits: parsed.data.waterEdits ?? [],
+    riverOverrides: parsed.data.riverOverrides ?? {},
     preview,
-    osmWaterCount: parsed.data.osmWaterCount ?? 0,
   };
   return saveMapToDb(parsed.meta.name, data);
 }

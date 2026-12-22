@@ -151,11 +151,6 @@ const hud = new HudOverlay(hudRoot, {
     lightPool.configureShadows(CONFIG, isSoftwareGl);
     hud.setShadowModeLabel(CONFIG.SHADOW_MODE);
   },
-  onToggleCarve: () => {
-    CONFIG.ENABLE_RIVER_CARVING = !CONFIG.ENABLE_RIVER_CARVING;
-    hud.setCarveLabel(CONFIG.ENABLE_RIVER_CARVING);
-    if (!playingGenerated) chunkManager.rebuildAllMeshes();
-  },
   onToggleHeadBob: () => {
     CONFIG.ENABLE_HEAD_BOB = !CONFIG.ENABLE_HEAD_BOB;
     hud.setBobLabel(CONFIG.ENABLE_HEAD_BOB);
@@ -196,16 +191,6 @@ const hud = new HudOverlay(hudRoot, {
     saveOptions(userOptions);
   },
   onToggleNaturalize: () => toggleNaturalize(),
-  onToggleRoads3d: () => {
-    CONFIG.ENABLE_OSM_ROADS_3D = !CONFIG.ENABLE_OSM_ROADS_3D;
-    hud.setRoads3dLabel(CONFIG.ENABLE_OSM_ROADS_3D);
-    if (!playingGenerated) world.applyOsmVisibilityFlags();
-  },
-  onToggleBuildings3d: () => {
-    CONFIG.ENABLE_OSM_BUILDINGS_3D = !CONFIG.ENABLE_OSM_BUILDINGS_3D;
-    hud.setBuildings3dLabel(CONFIG.ENABLE_OSM_BUILDINGS_3D);
-    if (!playingGenerated) world.applyOsmVisibilityFlags();
-  },
 });
 
 const tuning = new TuningPanel(hudRoot, CONFIG, tuningState, {
@@ -357,6 +342,8 @@ function startGeneratedMap(data: GeneratedMapData): void {
 
   const forestField = heightfieldWorld.loadMap(data, CONFIG);
   heightfieldWorld.setVisible(true);
+  world.setWaterSampleProvider(() => heightfieldWorld.getWaterSamples());
+  world.vegetation.setWaterExclusion((wx, wz) => heightfieldWorld.getWaterSignedDistance(wx, wz), 5);
   world.vegetation.setChunkField('hf', -data.halfM, -data.halfM, data.sizeM, forestField);
 
   const groundY = sampler.heightAt(0, 0) ?? data.minElev;
@@ -373,18 +360,16 @@ function startGeneratedMap(data: GeneratedMapData): void {
   hud.setModeLabel(true);
   hud.setWaiting(false);
   hud.setCoordInputValue(`${data.params.lat.toFixed(6)}, ${data.params.lon.toFixed(6)}`);
-  hud.setStatus(`${data.params.mapSizeKm}×${data.params.mapSizeKm} km map · ${data.lakes.length} lakes · ${data.rivers.length} rivers`);
+  hud.setStatus(`${data.params.mapSizeKm}×${data.params.mapSizeKm} km map · ${data.rivers.length} automatic rivers`);
   document.body.dataset.mode = 'generated';
   showScreen('game');
 }
-
-world.onOsmStatusChange((key, status) => tileDebug.setOsmStatus(key, status));
 
 chunkManager.onChunkReady((info) => {
   if (playingGenerated) return;
   tileDebug.showTile(
     info.key, info.dem, info.raw, info.styled, info.mask, info.activeImage, info.stats,
-    world.getOsmStatus(info.key), info.forestField,
+    undefined, info.forestField,
   );
   world.onChunkReady(info.key, info.tile, info.activeImage, info.mask, info.forestField);
 });
@@ -392,7 +377,7 @@ chunkManager.onChunkTextureUpdated((info) => {
   if (playingGenerated) return;
   tileDebug.showTile(
     info.key, info.dem, info.raw, info.styled, info.mask, info.activeImage, info.stats,
-    world.getOsmStatus(info.key), info.forestField,
+    undefined, info.forestField,
   );
   world.onChunkTextureUpdated(info.key, info.tile, info.activeImage, info.mask, info.forestField);
 });
@@ -441,6 +426,8 @@ function loadLocation(raw: string): void {
   if (!parsed) { hud.setError('Invalid coordinates'); return; }
   hud.setError(null);
   playingGenerated = false;
+  world.setWaterSampleProvider(null);
+  world.vegetation.setWaterExclusion(null);
   heightfieldWorld.clear();
   heightfieldWorld.setVisible(false);
   origin = createWorldOrigin(parsed.lat, parsed.lon, CONFIG.CHUNK_ZOOM);
@@ -502,10 +489,7 @@ handleResize();
 hud.setCoordInputValue(`${CONFIG.DEFAULT_LAT.toFixed(6)}, ${CONFIG.DEFAULT_LON.toFixed(6)}`);
 hud.setSnapLabel(CONFIG.ENABLE_VERTEX_SNAP);
 hud.setShadowModeLabel(CONFIG.SHADOW_MODE);
-hud.setCarveLabel(CONFIG.ENABLE_RIVER_CARVING);
 hud.setNaturalizeLabel(CONFIG.ENABLE_NATURALIZE);
-hud.setRoads3dLabel(CONFIG.ENABLE_OSM_ROADS_3D);
-hud.setBuildings3dLabel(CONFIG.ENABLE_OSM_BUILDINGS_3D);
 hud.setBobLabel(CONFIG.ENABLE_HEAD_BOB);
 hud.setAudioLabel(CONFIG.ENABLE_AUDIO);
 hud.setAutoQualityLabel(CONFIG.ENABLE_AUTO_QUALITY);
