@@ -1,7 +1,5 @@
 /**
- * Fixed dynamic PointLight pool (max 8-10 allocated once at startup to prevent
- * shader recompiles) moving only the nearest lamp anchors to the player.
- * Also manages OFF / BLOB / REAL shadow modes:
+ * Manages sun/moon directional lighting and OFF / BLOB / REAL shadow modes:
  * - REAL uses a texel-snapped BasicShadowMap (512/1024/2048, 120m radius around player)
  * - Throttled updates: only re-bakes when player moves >20m or sun moves >~2.5 deg
  */
@@ -9,30 +7,7 @@
 import * as THREE from 'three';
 import type { AppConfig, ShadowMode } from '../config';
 
-export function selectNearestIndices(
-  px: number,
-  pz: number,
-  anchors: ReadonlyArray<{ x: number; z: number }>,
-  limit: number,
-): number[] {
-  if (anchors.length === 0 || limit <= 0) return [];
-  const scored: Array<{ idx: number; distSq: number }> = [];
-  for (let i = 0; i < anchors.length; i++) {
-    const dx = anchors[i].x - px;
-    const dz = anchors[i].z - pz;
-    scored.push({ idx: i, distSq: dx * dx + dz * dz });
-  }
-  scored.sort((a, b) => a.distSq - b.distSq);
-  const count = Math.min(limit, scored.length);
-  const out: number[] = [];
-  for (let i = 0; i < count; i++) out.push(scored[i].idx);
-  return out;
-}
-
 export class LightPool {
-  private readonly scene: THREE.Scene;
-  private readonly lights: THREE.PointLight[] = [];
-  private lightsAttached = false;
   private readonly sunLight: THREE.DirectionalLight;
   private readonly renderer: THREE.WebGLRenderer;
   private shadowMode: ShadowMode = 'BLOB';
@@ -46,22 +21,11 @@ export class LightPool {
   private lastInfo = 'BLOB';
 
   constructor(
-    scene: THREE.Scene,
     renderer: THREE.WebGLRenderer,
     sunLight: THREE.DirectionalLight,
-    maxLights: number,
   ) {
-    this.scene = scene;
     this.renderer = renderer;
     this.sunLight = sunLight;
-    const count = Math.max(1, Math.min(10, maxLights));
-
-    for (let i = 0; i < count; i++) {
-      const color = i % 4 === 3 ? 0x9ec4e8 : 0xffb15c;
-      const l = new THREE.PointLight(color, 0, 56, 1.5);
-      l.position.set(0, -9999, 0);
-      this.lights.push(l);
-    }
 
     renderer.shadowMap.autoUpdate = false;
     renderer.shadowMap.type = THREE.BasicShadowMap;
@@ -117,8 +81,6 @@ export class LightPool {
   update(
     playerPos: THREE.Vector3,
     sunDir: THREE.Vector3,
-    anchors: ReadonlyArray<THREE.Vector3>,
-    lampFactor: number,
     nightFactor: number,
     cfg: AppConfig,
   ): void {
@@ -157,44 +119,9 @@ export class LightPool {
       this.sunLight.target.updateMatrixWorld();
       this.sunLight.position.set(playerPos.x + dx * 320, playerPos.y + dy * 320, playerPos.z + dz * 320);
     }
-
-    // Only attach PointLights to the scene when 3D OSM roads (street lamps) are enabled
-    this.setPointLightsEnabled(cfg.ENABLE_OSM_ROADS_3D);
-    if (!this.lightsAttached) return;
-
-    // Lamps smoothly fade on when sun drops below LAMP_ON_ELEVATION_DEG
-    const baseIntensity = lampFactor * 95;
-    const chosen = baseIntensity > 0.5 ? selectNearestIndices(playerPos.x, playerPos.z, anchors, this.lights.length) : [];
-    for (let i = 0; i < this.lights.length; i++) {
-      const l = this.lights[i];
-      if (i < chosen.length) {
-        l.position.copy(anchors[chosen[i]]);
-        l.intensity = baseIntensity;
-      } else {
-        l.intensity = 0;
-      }
-    }
-  }
-
-  setPointLightsEnabled(enabled: boolean): void {
-    if (enabled === this.lightsAttached) return;
-    if (enabled) {
-      for (const l of this.lights) this.scene.add(l);
-      this.lightsAttached = true;
-    } else {
-      for (const l of this.lights) {
-        l.intensity = 0;
-        l.parent?.remove(l);
-      }
-      this.lightsAttached = false;
-    }
   }
 
   dispose(): void {
     this.sunLight.shadow.map?.dispose();
-    for (const l of this.lights) {
-      l.parent?.remove(l);
-    }
-    this.lightsAttached = false;
   }
 }

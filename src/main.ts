@@ -107,7 +107,7 @@ sharedUniforms.uTreeLineM.value = CONFIG.TREE_LINE_M;
 sharedUniforms.uForestMidRadiusM.value = CONFIG.FOREST_MID_RADIUS_M;
 world.sky.setCloudDetailLevel(CONFIG.CLOUD_DETAIL_LEVEL);
 
-const lightPool = new LightPool(scene, renderer, sun, CONFIG.MAX_POINT_LIGHTS);
+const lightPool = new LightPool(renderer, sun);
 lightPool.configureShadows(CONFIG, isSoftwareGl);
 const testScene = createTestScene(scene, {
   ground: tex.ground, walls: tex.walls, props: tex.props, foliage: tex.foliage,
@@ -378,7 +378,7 @@ chunkManager.onChunkReady((info) => {
   if (playingGenerated) return;
   tileDebug.showTile(
     info.key, info.dem, info.raw, info.styled, info.mask, info.activeImage, info.stats,
-    undefined, info.forestField,
+    info.forestField,
   );
   world.onChunkReady(info.key, info.tile, info.activeImage, info.mask, info.forestField);
 });
@@ -386,7 +386,7 @@ chunkManager.onChunkTextureUpdated((info) => {
   if (playingGenerated) return;
   tileDebug.showTile(
     info.key, info.dem, info.raw, info.styled, info.mask, info.activeImage, info.stats,
-    undefined, info.forestField,
+    info.forestField,
   );
   world.onChunkTextureUpdated(info.key, info.tile, info.activeImage, info.mask, info.forestField);
 });
@@ -648,8 +648,6 @@ function tick(): void {
   lightPool.update(
     _playerVec,
     world.sky.getSunDirection(),
-    mode === 'terrain' && !playingGenerated ? world.getLampAnchors() : [],
-    wf.celestial.lampFactor,
     wf.celestial.nightFactor,
     CONFIG,
   );

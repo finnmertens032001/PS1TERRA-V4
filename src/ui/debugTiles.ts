@@ -1,7 +1,7 @@
 /**
  * Tile debug inspector overlay: shows decoded Terrarium elevation heightmap,
  * raw Esri imagery (with Before / After / Mask overlay toggle), naturalization mask,
- * PSX-stylized dithered tile, per-tile OSM status, and PNG export buttons for fixtures.
+ * PSX-stylized dithered tile, and PNG export buttons for fixtures.
  */
 
 import {
@@ -11,7 +11,6 @@ import {
   MASK_CLOUD_SHADOW,
   type NaturalizeStats,
 } from '../data/naturalize';
-import type { OsmTileStatus } from '../data/overpass';
 import type { DemTile, RgbaImage } from '../data/types';
 import {
   SPECIES_BIRCH,
@@ -219,8 +218,6 @@ export class TileDebugOverlay {
   private readonly maskCanvas: HTMLCanvasElement;
   private readonly psxCanvas: HTMLCanvasElement;
   private readonly statsEl: HTMLElement;
-  private readonly osmEl: HTMLElement;
-  private readonly osmStatuses = new Map<string, OsmTileStatus>();
   private previewMode: PreviewMode = 'overlay';
   private lastTile: LastTileState | null = null;
   private dirty = false;
@@ -334,11 +331,6 @@ export class TileDebugOverlay {
     this.statsEl.textContent = 'Press T to toggle inspector.';
     this.panel.appendChild(this.statsEl);
 
-    this.osmEl = document.createElement('div');
-    this.osmEl.className = 'mt-0.5 font-mono text-[9px] text-[#9ec48e]';
-    this.osmEl.textContent = 'OSM: pending';
-    this.panel.appendChild(this.osmEl);
-
     root.appendChild(this.panel);
   }
 
@@ -363,35 +355,6 @@ export class TileDebugOverlay {
     } else {
       drawOverlayToCanvas(this.rawCanvas, this.lastTile.raw, this.lastTile.mask);
       this.rawCapEl.textContent = 'Esri + Mask';
-    }
-  }
-
-  private renderOsmStatus(key: string): void {
-    const st = this.osmStatuses.get(key);
-    if (!st) {
-      this.osmEl.className = 'mt-0.5 font-mono text-[9px] text-[#9e9580]';
-      this.osmEl.textContent = 'OSM: pending';
-      return;
-    }
-    if (st.state === 'ok') {
-      this.osmEl.className = 'mt-0.5 font-mono text-[9px] text-[#9ec48e]';
-      this.osmEl.textContent =
-        `OSM ok (${st.source ?? 'net'}): ${st.roads ?? 0} rds · ${st.buildings ?? 0} blds · ` +
-        `${st.areas ?? 0} areas · ${st.agricultural ?? 0} agri · ${st.railways ?? 0} rail · ${st.water ?? 0} water`;
-    } else if (st.state === 'failed') {
-      this.osmEl.className = 'mt-0.5 font-mono text-[9px] text-[#d97862]';
-      this.osmEl.textContent =
-        `OSM failed (HTTP ${st.httpStatus ?? 'err'}, retries ${st.retries}): ${st.error ?? 'error'}`;
-    } else {
-      this.osmEl.className = 'mt-0.5 font-mono text-[9px] text-[#e8be78]';
-      this.osmEl.textContent = `OSM: ${st.state}${st.retries > 0 ? ` (retry #${st.retries})` : ''}...`;
-    }
-  }
-
-  setOsmStatus(key: string, status: OsmTileStatus): void {
-    this.osmStatuses.set(key, status);
-    if (this.visible && this.lastTile && this.lastTile.key === key) {
-      this.renderOsmStatus(key);
     }
   }
 
@@ -430,7 +393,6 @@ export class TileDebugOverlay {
       `DEM ${range.min.toFixed(0)}–${range.max.toFixed(0)}m | ` +
       `Art ${pct(counts.art)} · Agri ${pct(counts.agri)} · Cld ${pct(counts.cld)} · Shd ${pct(counts.shd)} | ` +
       `OSM ${osmPx}px / Heur ${heurPx}px${lumNote}${forestNote}`;
-    this.renderOsmStatus(t.key);
   }
 
   showTile(
@@ -441,10 +403,8 @@ export class TileDebugOverlay {
     mask: Uint8Array | null = null,
     clean?: RgbaImage,
     stats?: NaturalizeStats | null,
-    osmStatus?: OsmTileStatus,
     forestField?: ForestField | null,
   ): void {
-    if (osmStatus) this.osmStatuses.set(key, osmStatus);
     this.lastTile = {
       key,
       dem,

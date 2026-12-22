@@ -28,9 +28,6 @@ export interface AppConfig {
   LOD_HYSTERESIS_M: number;            // Deadband (m) stopping LOD flapping. Free.
   LOD_SEGMENTS: [number, number, number]; // Grid subdivisions per LOD. Quadratic tri cost.
   CHUNK_SKIRT_DEPTH_M: number;         // Downward edge skirt depth (m). Negligible vertex cost.
-  FETCH_CONCURRENCY: number;           // Parallel tile HTTP fetches. Higher = faster pop-in.
-  OVERPASS_PAUSE_MS: number;           // Cooldown (ms) between Overpass calls. Free.
-  MAX_POINT_LIGHTS: number;            // Fixed dynamic PointLight pool size (8-10). High frag cost.
   SAT_TEX_SIZE: number;                // Stylized satellite tile size (px). One-time CPU cost.
   ENABLE_HIRES_IMAGERY: boolean;       // 4x4 z15 imagery upgrade (~3 m/px). Heavy network/CPU cost.
   DITHER_STRENGTH: number;             // Ordered Bayer 4x4 strength (0..1). Free (1 quad pass).
@@ -111,7 +108,6 @@ export interface AppConfig {
   ENABLE_PARTICLES: boolean;           // Butterflies/fireflies/pollen (<=200). Very low.
   MAX_PARTICLES: number;               // Cap on active ambient particles. Very low.
   ENABLE_MORNING_MIST: boolean;        // Low dawn valley/river mist billboards. Low.
-  ENABLE_CHIMNEY_SMOKE: boolean;       // Evening/winter chimney smoke on OSM houses. Low.
   ENABLE_HEAD_BOB: boolean;            // Subtle walking camera bob. Free.
 
   // Phase E — Ambient Audio
@@ -175,9 +171,6 @@ export const DEFAULT_CONFIG: AppConfig = {
   LOD_HYSTERESIS_M: 350,
   LOD_SEGMENTS: [64, 32, 16],
   CHUNK_SKIRT_DEPTH_M: 4,
-  FETCH_CONCURRENCY: 4,
-  OVERPASS_PAUSE_MS: 1800,
-  MAX_POINT_LIGHTS: 8,
   SAT_TEX_SIZE: 256,
   ENABLE_HIRES_IMAGERY: false,
   DITHER_STRENGTH: 0.28,
@@ -254,7 +247,6 @@ export const DEFAULT_CONFIG: AppConfig = {
   ENABLE_PARTICLES: true,
   MAX_PARTICLES: 180,
   ENABLE_MORNING_MIST: true,
-  ENABLE_CHIMNEY_SMOKE: true,
   ENABLE_HEAD_BOB: true,
 
   ENABLE_AUDIO: true,

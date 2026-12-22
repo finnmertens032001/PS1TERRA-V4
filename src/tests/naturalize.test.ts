@@ -7,7 +7,6 @@ import {
   MASK_NATURAL,
   naturalizeSatelliteBuffer,
 } from '../data/naturalize';
-import { parseOverpassJson } from '../data/overpass';
 import { stitchTileGrid } from '../data/imagery';
 import { tileToLatLon } from '../core/geo';
 import { hash2D } from '../core/noise';
@@ -571,61 +570,7 @@ describe('naturalizeSatelliteBuffer', () => {
   });
 });
 
-describe('overpass multipolygons & z15 tile stitching', () => {
-  it('parses multipolygon relations with outer/inner rings, agricultural meadow, and railways', () => {
-    const outer = [
-      { lat: 46.60, lon: 25.00 },
-      { lat: 46.60, lon: 25.04 },
-      { lat: 46.64, lon: 25.04 },
-      { lat: 46.64, lon: 25.00 },
-      { lat: 46.60, lon: 25.00 },
-    ];
-    const inner = [
-      { lat: 46.61, lon: 25.01 },
-      { lat: 46.61, lon: 25.03 },
-      { lat: 46.63, lon: 25.03 },
-      { lat: 46.63, lon: 25.01 },
-      { lat: 46.61, lon: 25.01 },
-    ];
-    const json = {
-      elements: [
-        {
-          type: 'relation',
-          id: 20,
-          tags: { type: 'multipolygon', landuse: 'farmland' },
-          members: [
-            { type: 'way', ref: 10, role: 'outer', geometry: outer },
-            { type: 'way', ref: 11, role: 'inner', geometry: inner },
-          ],
-        },
-        {
-          type: 'way',
-          id: 30,
-          geometry: outer,
-          tags: { landuse: 'meadow', meadow: 'agricultural' },
-        },
-        {
-          type: 'way',
-          id: 31,
-          geometry: outer,
-          tags: { natural: 'grassland' },
-        },
-        {
-          type: 'way',
-          id: 40,
-          geometry: [outer[0], outer[1]],
-          tags: { railway: 'rail' },
-        },
-      ],
-    };
-
-    const parsed = parseOverpassJson('13/4665/2900', json);
-    expect(parsed.agricultural?.length).toBe(2);
-    expect(parsed.agricultural?.[0].innerPolygons?.length).toBe(1);
-    expect(parsed.railways?.length).toBe(1);
-    expect(parsed.areas?.length ?? 0).toBe(0);
-  });
-
+describe('z15 tile stitching', () => {
   it('stitches a 4x4 grid of equal tiles into the expected pixel layout', () => {
     const tiles: RgbaImage[] = [];
     for (let i = 0; i < 16; i++) {

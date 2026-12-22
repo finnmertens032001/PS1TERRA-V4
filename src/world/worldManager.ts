@@ -10,11 +10,8 @@ import { tileBoundsWorld, type TileCoord, type WorldOrigin } from '../core/geo';
 import type { RgbaImage } from '../data/types';
 import type { ChunkManager } from '../terrain/chunkManager';
 import type { HeightSampler } from '../terrain/heightSampler';
-import type { FacadeTextureSet } from '../textures/facades';
 import type { FoliageTextureSet } from '../textures/foliage';
 import type { PropTextureSet } from '../textures/props';
-import type { RoadTextureSet } from '../textures/roads';
-import type { RoofTextureSet } from '../textures/roofs';
 import type { SkyTextureSet } from '../textures/sky';
 import type { WallTextureSet } from '../textures/walls';
 import type { WaterTextureSet } from '../textures/water';
@@ -33,10 +30,7 @@ import { WeatherSystem, type WeatherState } from './weather';
 export interface WorldTextures {
   sky: SkyTextureSet;
   water: WaterTextureSet;
-  roads: RoadTextureSet;
   walls: WallTextureSet;
-  roofs: RoofTextureSet;
-  facades: FacadeTextureSet;
   props: PropTextureSet;
   foliage: FoliageTextureSet;
   bark: THREE.CanvasTexture;
@@ -66,7 +60,6 @@ export class WorldManager {
   private readonly sampler: HeightSampler;
   private readonly cfg: AppConfig;
   private readonly castersScratch: BlobCaster[] = [];
-  private readonly emptyAnchors: THREE.Vector3[] = [];
   private waterSampleProvider: (() => ReadonlyArray<{ x: number; y: number; z: number }>) | null = null;
 
   constructor(
@@ -210,10 +203,6 @@ export class WorldManager {
     const forestCover = fSample ? fSample.density : 0;
     const vegetationCounts = this.vegetation.getCounts();
     return { clock, celestial: cel, palette: pal, weather, blobCount, waterDistM, forestCover, vegetationCounts };
-  }
-
-  getLampAnchors(): ReadonlyArray<THREE.Vector3> {
-    return this.emptyAnchors;
   }
 
   dispose(): void {

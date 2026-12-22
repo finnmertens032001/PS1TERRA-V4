@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { decodeTerrariumRgba, sampleDemBilinear, terrariumUrl } from '../data/elevation';
 import { esriImageryUrl } from '../data/imagery';
 import { stylizeSatelliteBuffer } from '../data/satStyle';
-import { buildOverpassQuery, parseOverpassJson } from '../data/overpass';
 import { LruCache } from '../data/cache';
 import { EARTHY_TERRAIN_PALETTE } from '../style/palettes';
 
@@ -56,71 +55,7 @@ describe('elevation & imagery clients', () => {
   });
 });
 
-describe('overpass & cache', () => {
-  it('builds bbox Overpass query and parses roads, water, buildings', () => {
-    const q = buildOverpassQuery({ south: 46.6, west: 25.0, north: 46.7, east: 25.1 });
-    expect(q).toContain('way["highway"]');
-    expect(q).toContain('way["building"]');
-    const parsed = parseOverpassJson('13/1/1', {
-      elements: [
-        {
-          type: 'way',
-          id: 1,
-          tags: { highway: 'secondary' },
-          geometry: [{ lat: 46.6, lon: 25.0 }, { lat: 46.61, lon: 25.01 }],
-        },
-        {
-          type: 'way',
-          id: 2,
-          tags: { waterway: 'river' },
-          geometry: [{ lat: 46.6, lon: 25.0 }, { lat: 46.62, lon: 25.02 }],
-        },
-        {
-          type: 'way',
-          id: 3,
-          tags: { building: 'yes', 'building:levels': '3' },
-          geometry: [
-            { lat: 46.6, lon: 25.0 },
-            { lat: 46.6, lon: 25.001 },
-            { lat: 46.601, lon: 25.001 },
-            { lat: 46.6, lon: 25.0 },
-          ],
-        },
-        {
-          type: 'way',
-          id: 4,
-          tags: { landuse: 'forest' },
-          geometry: [
-            { lat: 46.61, lon: 25.0 },
-            { lat: 46.61, lon: 25.01 },
-            { lat: 46.62, lon: 25.01 },
-            { lat: 46.61, lon: 25.0 },
-          ],
-        },
-        {
-          type: 'way',
-          id: 5,
-          tags: { natural: 'scrub' },
-          geometry: [
-            { lat: 46.62, lon: 25.0 },
-            { lat: 46.62, lon: 25.005 },
-            { lat: 46.625, lon: 25.005 },
-            { lat: 46.62, lon: 25.0 },
-          ],
-        },
-      ],
-    });
-    expect(parsed.roads).toHaveLength(1);
-    expect(parsed.water).toHaveLength(1);
-    expect(parsed.buildings).toHaveLength(1);
-    expect(parsed.buildings[0].levels).toBe(3);
-    expect(parsed.woodland).toHaveLength(2);
-    expect(parsed.woodland?.[0].kind).toBe('forest');
-    expect(parsed.woodland?.[1].kind).toBe('scrub');
-    expect(parsed.areas ?? []).toHaveLength(0);
-    expect(parsed.agricultural ?? []).toHaveLength(0);
-  });
-
+describe('cache', () => {
   it('evicts least-recently-used entries in LruCache', () => {
     const c = new LruCache<number>(2);
     c.set('a', 1);
