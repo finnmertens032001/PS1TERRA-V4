@@ -7,8 +7,16 @@ import { latLonToTileFloat, metersPerPixel, tileToLatLon, type TileCoord } from 
 import { clamp, lerp } from '../core/math';
 import { fbm2D, hash2D } from '../core/noise';
 import { sampleDemBilinear } from '../data/elevation';
-import { MASK_AGRICULTURAL, MASK_ARTIFICIAL, MASK_NATURAL } from '../data/naturalize';
+import { MASK_AGRICULTURAL, MASK_ARTIFICIAL } from '../data/naturalize';
 import type { DemTile, OsmChunkData, RgbaImage } from '../data/types';
+import {
+  classifyForestType,
+  computeEdgeDensityFactor,
+  computeForestEdgeDistanceM,
+  estimateTemperatureAndMoisture,
+  FOREST_TYPE_NONE,
+  type ForestTypeCode,
+} from './biomeEcology';
 
 export const FOREST_FIELD_SIZE = 128;
 
@@ -17,13 +25,29 @@ export const SPECIES_CONIFER = 1;
 export const SPECIES_BROADLEAF = 2;
 export const SPECIES_BIRCH = 3;
 export const SPECIES_DWARF_PINE = 4;
+export const SPECIES_PINE = 5;
+export const SPECIES_WILLOW = 6;
+export const SPECIES_AUTUMN_BROADLEAF = 7;
+export const SPECIES_DEAD_TREE = 8;
 
 export type ForestSpeciesCode =
   | typeof SPECIES_NONE
   | typeof SPECIES_CONIFER
   | typeof SPECIES_BROADLEAF
   | typeof SPECIES_BIRCH
-  | typeof SPECIES_DWARF_PINE;
+  | typeof SPECIES_DWARF_PINE
+  | typeof SPECIES_PINE
+  | typeof SPECIES_WILLOW
+  | typeof SPECIES_AUTUMN_BROADLEAF
+  | typeof SPECIES_DEAD_TREE;
+
+export type GroundFloraKind =
+  | 'bush'
+  | 'fern'
+  | 'grass'
+  | 'tallGrass'
+  | 'mushroom'
+  | 'fallenLog';
 
 export interface ForestField {
   tile: TileCoord;
@@ -36,6 +60,8 @@ export interface ForestField {
   heightScale: Uint8Array;
   /** 0..255 undergrowth / shrub / edge density */
   shrubDensity: Uint8Array;
+  /** Optional FOREST_TYPE_* classification per cell */
+  forestType?: Uint8Array;
   /** Average forest coverage 0..1 */
   coverage: number;
 }
@@ -56,6 +82,9 @@ export interface ForestSample {
   species: ForestSpeciesCode;
   heightM: number;
   shrubDensity: number; // 0..1
+  forestType?: ForestTypeCode;
+  /** Approximate distance to water in meters (used to allow riparian willows closer to banks) */
+  waterDistM?: number;
 }
 
 export interface ForestInstance {
@@ -67,6 +96,8 @@ export interface ForestInstance {
   trunkRadiusM: number;
   yaw: number;
   isUndergrowth: boolean;
+  groundKind?: GroundFloraKind;
+  tilt?: number;
 }
 
 export function decodeTreeHeightM(code: number, species: ForestSpeciesCode): number {
@@ -77,7 +108,16 @@ export function decodeTreeHeightM(code: number, species: ForestSpeciesCode): num
   if (species === SPECIES_BIRCH) {
     return lerp(8.0, 23.0, t);
   }
-  if (species === SPECIES_BROADLEAF) {
+  if (species === SPECIES_WILLOW) {
+    return lerp(7.5, 18.0, t);
+  }
+  if (species === SPECIES_PINE) {
+    return lerp(11.0, 31.0, t);
+  }
+  if (species === SPECIES_DEAD_TREE) {
+    return lerp(7.0, 22.0, t);
+  }
+  if (species === SPECIES_BROADLEAF || species === SPECIES_AUTUMN_BROADLEAF) {
     return lerp(10.0, 30.0, t);
   }
   return lerp(9.0, 35.0, t);
@@ -202,6 +242,7 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
   const species = new Uint8Array(total);
   const heightScale = new Uint8Array(total);
   const shrubDensity = new Uint8Array(total);
+  const forestType = new Uint8Array(total);
 
   // 1. Pre-rasterize OSM woodland, water, and active road/building exclusions
   const osmWood = new Uint8Array(total); // 1 = forest/wood, 2 = scrub
@@ -283,7 +324,7 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
       const dhdz = (elevGrid[pyS * size + cx] - elevGrid[pyN * size + cx]) / dyM;
       const gradMag = Math.hypot(dhdx, dhdz);
       const slopeDeg = (Math.atan(gradMag) * 180) / Math.PI;
-      if (slopeDeg >= 45) continue;
+      if (slopeDeg >= 34) continue;
 
       // North-facing shaded slope: elevation rises to the south (dhdz > 0)
       const northFacing = gradMag > 0.08 ? clamp(dhdz / Math.max(0.08, gradMag), -1, 1) : 0;
@@ -405,11 +446,11 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
         d += northFacing * 0.10 + valley * 0.12;
       }
 
-      // Slope thinning above 28 deg down to 0 at 45 deg
-      if (slopeDeg > 28) {
-        const slopeFade = clamp(1 - (slopeDeg - 28) / 17, 0, 1);
+      // Slope thinning above 25 deg down to 0 at 34 deg
+      if (slopeDeg > 25) {
+        const slopeFade = clamp(1 - (slopeDeg - 25) / 9, 0, 1);
         d *= slopeFade;
-        shrub *= clamp(1 - (slopeDeg - 32) / 15, 0, 1);
+        shrub *= clamp(1 - (slopeDeg - 26) / 8, 0, 1);
       }
 
       // Subalpine krummholz & treeline tapering
@@ -423,7 +464,26 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
       rawDensity[idx] = clamp(d, 0, 1);
       shrubDensity[idx] = Math.round(clamp(shrub, 0, 1) * 255);
 
-      // Species selection by altitude + temperature/aspect + coherent stand noise
+      // Species selection by climate (latitude + altitude + aspect + moisture) & coherent stand noise
+      const altRatioClamped = clamp(altRatio, 0, 1.2);
+      const climate = estimateTemperatureAndMoisture({
+        absLat: Math.abs(centerLat),
+        altRatio: altRatioClamped,
+        northFacing,
+        valley,
+        slopeDeg,
+        noise: standNoise,
+      });
+      const fType = rawDensity[idx] > 0.05
+        ? classifyForestType({
+            tempNorm: climate.tempNorm,
+            moistureNorm: climate.moistureNorm,
+            altRatio: altRatioClamped,
+            noise: standNoise,
+          })
+        : FOREST_TYPE_NONE;
+      forestType[idx] = fType;
+
       let sp: ForestSpeciesCode = SPECIES_NONE;
       if (rawDensity[idx] > 0.05 || shrub > 0.25) {
         if (altRatio >= 0.84) {
@@ -439,6 +499,7 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
           // Lowland broadleaf + birch groves + dark north-slope spruce pockets
           if ((northFacing > 0.35 && standNoise < 0.32) || lum < 52) sp = SPECIES_CONIFER;
           else if (standNoise > 0.68 || lum > 84) sp = SPECIES_BIRCH;
+          else if (climate.moistureNorm < 0.32 && standNoise < 0.58) sp = SPECIES_PINE;
           else sp = SPECIES_BROADLEAF;
         }
       }
@@ -499,8 +560,28 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
 
       const byteD = Math.round(clamp(smoothDensity[idx], 0, 1) * 255);
       density[idx] = byteD;
-      densitySum += byteD / 255;
     }
+  }
+
+  // 4. Edge-to-core distance transform: forests thin dynamically toward open edges
+  const isForestMask = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    isForestMask[i] = density[i] >= 52 && !rewildedCell[i] ? 1 : 0;
+  }
+  const edgeDistM = computeForestEdgeDistanceM(isForestMask, size, cellM);
+  for (let i = 0; i < total; i++) {
+    if (isForestMask[i]) {
+      const edgeMult = computeEdgeDensityFactor(edgeDistM[i], 68);
+      const scaled = (density[i] / 255) * edgeMult;
+      density[i] = Math.round(clamp(scaled, 0, 1) * 255);
+      // Undergrowth stays rich in forest interiors and forms a shrubby skirt along edges
+      if (edgeMult > 0.55) {
+        shrubDensity[i] = Math.max(shrubDensity[i], Math.round(clamp(0.50 + edgeMult * 0.40, 0, 1) * 255));
+      } else {
+        shrubDensity[i] = Math.max(shrubDensity[i], Math.round(clamp(0.45 + (1 - edgeMult) * 0.28, 0, 1) * 255));
+      }
+    }
+    densitySum += density[i] / 255;
   }
 
   return {
@@ -510,6 +591,7 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
     species,
     heightScale,
     shrubDensity,
+    forestType,
     coverage: densitySum / total,
   };
 }
@@ -553,11 +635,13 @@ export function sampleForestFieldUV(field: ForestField, u: number, v: number): F
     }
   }
   const hCode = field.heightScale[ni] || 128;
+  const fType = field.forestType ? (field.forestType[ni] as ForestTypeCode) : FOREST_TYPE_NONE;
   return {
     density,
     species: sp,
     heightM: decodeTreeHeightM(hCode, sp),
     shrubDensity,
+    forestType: fType,
   };
 }
 
@@ -606,23 +690,73 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
 
       const keepRoll = hash2D(hx, hz, seedBase + 7);
       const dTarget = band === 'near' ? sample.density : Math.min(1, sample.density * 1.15);
-      // Probability shaped so dense stands (>=0.75) pack tightly while sparse meadows stay open
-      const prob = clamp(Math.pow(dTarget, 1.12) * (band === 'near' ? 0.96 : 0.94), 0, 0.98);
+      // Steeper power curve makes sparse forest edges genuinely open (few trees) while
+      // deep cores (d >= 0.85) stay thick and immersive.
+      const prob = clamp(Math.pow(dTarget, 1.38) * (band === 'near' ? 0.96 : 0.94), 0, 0.98);
       if (keepRoll > prob) {
-        // Near band spawns bushes/ferns/undergrowth on forest floor & clearing edges
-        if (band === 'near' && sample.shrubDensity > 0.18 && out.length < maxInstances) {
-          const shrubRoll = hash2D(hx, hz, seedBase + 17);
-          if (shrubRoll < sample.shrubDensity * 0.42 * clamp(densityScale, 0.25, 1.5)) {
-            const varS = hash2D(hx, hz, seedBase + 23);
+        // Near band spawns richer ground vegetation: denser inside forests, meadow grass/bushes outside
+        if (band === 'near' && out.length < maxInstances) {
+          const groundRoll = hash2D(hx, hz, seedBase + 17);
+          const varS = hash2D(hx, hz, seedBase + 23);
+          const varT = hash2D(hx, hz, seedBase + 29);
+          const inForest = sample.density > 0.22;
+          const groundProb = clamp(
+            (sample.shrubDensity * 0.52 + sample.density * 0.26) * clamp(densityScale, 0.25, 1.5),
+            0.0,
+            0.80,
+          );
+          if (sample.shrubDensity > 0.14 && groundRoll < groundProb) {
+            let groundKind: GroundFloraKind = 'bush';
+            let h = 1.2 + varS * 1.4;
+            let w = 1.7 + varS * 1.5;
+
+            if (inForest && sample.density > 0.50 && varT > 0.86) {
+              // Fallen mossy log on forest floor
+              groundKind = 'fallenLog';
+              h = 0.34 + varS * 0.22; // log diameter
+              w = 3.2 + varS * 3.8;   // log length
+            } else if (inForest && varT > 0.72) {
+              groundKind = 'mushroom';
+              h = 0.32 + varS * 0.28;
+              w = 0.55 + varS * 0.45;
+            } else if (inForest && varT > 0.42) {
+              groundKind = 'fern';
+              h = 0.85 + varS * 0.85;
+              w = 1.25 + varS * 1.1;
+            } else if (varT > 0.22) {
+              groundKind = inForest ? 'tallGrass' : 'grass';
+              h = (inForest ? 0.8 : 0.55) + varS * 0.6;
+              w = 1.0 + varS * 0.85;
+            } else {
+              groundKind = 'bush';
+              h = 1.15 + varS * 1.35;
+              w = 1.65 + varS * 1.45;
+            }
+
             out.push({
               wx,
               wz,
               species: sample.species,
-              heightM: 1.35 + varS * 1.5,
-              widthM: 1.9 + varS * 1.6,
+              heightM: h,
+              widthM: w,
               trunkRadiusM: 0,
               yaw: varS * Math.PI * 2,
               isUndergrowth: true,
+              groundKind,
+              tilt: groundKind === 'fallenLog' ? (varS - 0.5) * 0.08 : 0,
+            });
+          } else if (!inForest && sample.shrubDensity > 0.06 && groundRoll < Math.max(0.24, sample.shrubDensity * 0.65)) {
+            // Scattered meadow & rocky-bench grass tufts in open areas
+            out.push({
+              wx,
+              wz,
+              species: sample.species,
+              heightM: 0.48 + varS * 0.5,
+              widthM: 0.85 + varS * 0.7,
+              trunkRadiusM: 0,
+              yaw: varS * Math.PI * 2,
+              isUndergrowth: true,
+              groundKind: varT > 0.62 ? 'tallGrass' : 'grass',
             });
           }
         }
@@ -631,7 +765,21 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
 
       const varA = hash2D(hx, hz, seedBase + 11);
       const varB = hash2D(hx, hz, seedBase + 13);
+      const varC = hash2D(hx, hz, seedBase + 31);
       const yaw = varA * Math.PI * 2;
+
+      // Per-instance species variation: autumn variants, deadwood snags, pine/birch mixing
+      let instSpecies: ForestSpeciesCode = sample.species;
+      if (band === 'near') {
+        const deadChance = sample.density > 0.62 ? 0.065 : sample.density > 0.28 ? 0.032 : 0.015;
+        if (varC < deadChance && sample.species !== SPECIES_DWARF_PINE) {
+          instSpecies = SPECIES_DEAD_TREE;
+        } else if (sample.species === SPECIES_BROADLEAF && varC > 0.72) {
+          instSpecies = SPECIES_AUTUMN_BROADLEAF;
+        } else if (sample.species === SPECIES_CONIFER && varC > 0.88 && (sample.waterDistM ?? 999) > 12) {
+          instSpecies = SPECIES_PINE;
+        }
+      }
 
       if (band === 'mid') {
         const clumpH = sample.heightM * (0.95 + varB * 0.45);
@@ -639,7 +787,7 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
         out.push({
           wx,
           wz,
-          species: sample.species,
+          species: instSpecies,
           heightM: clumpH,
           widthM: clumpW,
           trunkRadiusM: 0,
@@ -649,22 +797,30 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
       } else {
         const treeH = sample.heightM * (0.72 + varB * 0.56);
         const widthRatio =
-          sample.species === SPECIES_CONIFER
+          instSpecies === SPECIES_CONIFER
             ? 0.48
-            : sample.species === SPECIES_DWARF_PINE
-              ? 1.08
-              : sample.species === SPECIES_BIRCH
-                ? 0.62
-                : 0.78;
+            : instSpecies === SPECIES_PINE
+              ? 0.52
+              : instSpecies === SPECIES_DWARF_PINE
+                ? 1.08
+                : instSpecies === SPECIES_BIRCH
+                  ? 0.62
+                  : instSpecies === SPECIES_WILLOW
+                    ? 0.92
+                    : instSpecies === SPECIES_DEAD_TREE
+                      ? 0.56
+                      : 0.78;
         const treeW = treeH * widthRatio * (0.86 + varA * 0.28);
-        const trunkRadiusM = sample.species === SPECIES_DWARF_PINE
+        const trunkRadiusM = instSpecies === SPECIES_DWARF_PINE
           ? 0.16
-          : clamp(treeH * 0.022, 0.22, 0.62);
+          : instSpecies === SPECIES_DEAD_TREE
+            ? clamp(treeH * 0.018, 0.18, 0.45)
+            : clamp(treeH * 0.022, 0.22, 0.62);
 
         out.push({
           wx,
           wz,
-          species: sample.species,
+          species: instSpecies,
           heightM: treeH,
           widthM: treeW,
           trunkRadiusM,
@@ -672,17 +828,34 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
           isUndergrowth: false,
         });
 
-        // Forest-floor fern/shrub cluster tucked next to broadleaf/mixed trunks
-        if (sample.shrubDensity > 0.28 && varB > 0.62 && out.length < maxInstances) {
+        // Forest-floor undergrowth tucked near trunks (denser inside mature forest cores)
+        if (sample.shrubDensity > 0.20 && varB > 0.48 && out.length < maxInstances) {
+          let gk: GroundFloraKind = 'fern';
+          let gh = 1.0 + varA * 1.1;
+          let gw = 1.4 + varA * 1.2;
+          if (sample.density > 0.52 && varC > 0.78) {
+            gk = 'mushroom';
+            gh = 0.28 + varA * 0.26;
+            gw = 0.5 + varA * 0.42;
+          } else if (varC > 0.55) {
+            gk = 'tallGrass';
+            gh = 0.7 + varA * 0.6;
+            gw = 1.05 + varA * 0.85;
+          } else if (varC < 0.26) {
+            gk = 'bush';
+            gh = 1.15 + varA * 1.2;
+            gw = 1.65 + varA * 1.3;
+          }
           out.push({
-            wx: wx + (jx - 0.5) * 1.4,
-            wz: wz + (jz - 0.5) * 1.4,
+            wx: wx + (jx - 0.5) * 1.6,
+            wz: wz + (jz - 0.5) * 1.6,
             species: sample.species,
-            heightM: 1.2 + varA * 1.2,
-            widthM: 1.7 + varA * 1.3,
+            heightM: gh,
+            widthM: gw,
             trunkRadiusM: 0,
             yaw: (yaw + 1.1) % (Math.PI * 2),
             isUndergrowth: true,
+            groundKind: gk,
           });
         }
       }

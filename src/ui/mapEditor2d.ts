@@ -8,8 +8,11 @@
 
 import { clamp, lerp } from '../core/math';
 import type {
+  BankCode,
+  BiomeCode,
   CoarseReliefData,
   ComputedLakeMesh,
+  MapPreviewData,
   MapRiverPath,
   UserEditMeta,
   UserFillLakeEdit,
@@ -18,8 +21,15 @@ import type {
   UserWaterEdit,
   Vec2,
 } from '../terrain/mapTypes';
+import {
+  BIOME_VIEW_LEGEND,
+  computeMapEcology,
+  getBiomeViewColor,
+  type ForestTypeCode,
+} from '../world/biomeEcology';
 
 export type MapEditorTool = 'select' | 'river' | 'fillLake' | 'pondCircle' | 'pondPoly';
+export type MapViewMode = 'relief' | 'biome';
 
 export interface MapEditor2DCallbacks {
   onAddEdit: (edit: UserWaterEdit) => void;
@@ -119,6 +129,8 @@ export class MapEditor2D {
 
   private relief: CoarseReliefData | null = null;
   private reliefCanvas: HTMLCanvasElement | null = null;
+  private biomeCanvas: HTMLCanvasElement | null = null;
+  private viewMode: MapViewMode = 'relief';
   private innerSizeM = 7000;
 
   private rivers: ReadonlyArray<MapRiverPath> = [];
@@ -207,6 +219,64 @@ export class MapEditor2D {
     this.reliefCanvas = this.buildShadedReliefCanvas(relief);
     this.resetView();
     this.needsRender = true;
+  }
+
+  setViewMode(mode: MapViewMode): void {
+    if (this.viewMode === mode) return;
+    this.viewMode = mode;
+    this.needsRender = true;
+  }
+
+  setBiomePreview(preview: MapPreviewData, lat: number, treeLineM: number): void {
+    const eco = computeMapEcology({
+      heights: preview.heights,
+      gridSize: preview.gridSize,
+      sizeM: preview.sizeM,
+      biomeMask: preview.biomeMask,
+      bankMask: preview.bankMask,
+      bankWeight: new Uint8Array(preview.bankWeight.length).map((_, i) => Math.round(clamp(preview.bankWeight[i], 0, 1) * 255)),
+      activeWaterSurface: preview.waterSurface,
+      waterSdf: preview.waterSdf,
+      waterSdfSize: preview.waterSdf ? preview.gridSize : undefined,
+      lat,
+      treeLineM,
+      outSize: Math.min(128, preview.gridSize),
+    });
+
+    const n = eco.size;
+    const off = document.createElement('canvas');
+    off.width = n;
+    off.height = n;
+    const octx = off.getContext('2d');
+    if (octx) {
+      const img = octx.createImageData(n, n);
+      const d = img.data;
+      const g = preview.gridSize;
+      for (let z = 0; z < n; z++) {
+        const sz = Math.min(g - 1, Math.round((z / Math.max(1, n - 1)) * (g - 1)));
+        for (let x = 0; x < n; x++) {
+          const sx = Math.min(g - 1, Math.round((x / Math.max(1, n - 1)) * (g - 1)));
+          const si = sz * g + sx;
+          const i = z * n + x;
+          const rgb = getBiomeViewColor(
+            preview.biomeMask[si] as BiomeCode,
+            preview.bankMask[si] as BankCode,
+            preview.bankWeight[si],
+            eco.forestTypes[i] as ForestTypeCode,
+            eco.edgeFactor[i] / 255,
+            !Number.isNaN(preview.waterSurface[si]),
+          );
+          const o = i * 4;
+          d[o] = rgb[0];
+          d[o + 1] = rgb[1];
+          d[o + 2] = rgb[2];
+          d[o + 3] = 255;
+        }
+      }
+      octx.putImageData(img, 0, 0);
+      this.biomeCanvas = off;
+      this.needsRender = true;
+    }
   }
 
   setComputedWater(
@@ -866,7 +936,12 @@ export class MapEditor2D {
     const halfIn = this.innerSizeM * 0.5;
     const il = this.worldToScreen(-halfIn, -halfIn);
     const ir = this.worldToScreen(halfIn, halfIn);
-    ctx.fillStyle = 'rgba(10, 9, 7, 0.24)';
+    if (this.viewMode === 'biome' && this.biomeCanvas) {
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(this.biomeCanvas, il.sx, il.sy, ir.sx - il.sx, ir.sy - il.sy);
+      ctx.imageSmoothingEnabled = true;
+    }
+    ctx.fillStyle = this.viewMode === 'biome' ? 'rgba(10, 9, 7, 0.52)' : 'rgba(10, 9, 7, 0.24)';
     ctx.fillRect(tl.sx, tl.sy, br.sx - tl.sx, Math.max(0, il.sy - tl.sy));
     ctx.fillRect(tl.sx, ir.sy, br.sx - tl.sx, Math.max(0, br.sy - ir.sy));
     ctx.fillRect(tl.sx, il.sy, Math.max(0, il.sx - tl.sx), Math.max(0, ir.sy - il.sy));
@@ -1072,6 +1147,38 @@ export class MapEditor2D {
       for (const p of this.draftPoints) {
         const sp = this.worldToScreen(p.x, p.z);
         this.drawHandle(sp.sx, sp.sy, '#f2cf8e');
+      }
+    }
+
+    // 7b. Compact biome legend overlay when Biome View is active
+    if (this.viewMode === 'biome') {
+      const cols = 2;
+      const rowH = 13;
+      const rows = Math.ceil(BIOME_VIEW_LEGEND.length / cols);
+      const boxW = 208;
+      const boxH = rows * rowH + 22;
+      const lx = 8;
+      const ly = Math.max(8, this.height - boxH - 8);
+      ctx.fillStyle = 'rgba(16, 14, 11, 0.88)';
+      ctx.strokeStyle = '#6e6552';
+      ctx.lineWidth = 1;
+      ctx.fillRect(lx, ly, boxW, boxH);
+      ctx.strokeRect(lx, ly, boxW, boxH);
+      ctx.fillStyle = '#e8be78';
+      ctx.font = 'bold 9px ui-monospace, monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText('BIOMES (LIGHT EDGE -> DARK CORE)', lx + 6, ly + 11);
+      ctx.font = '9px ui-monospace, monospace';
+      for (let i = 0; i < BIOME_VIEW_LEGEND.length; i++) {
+        const item = BIOME_VIEW_LEGEND[i];
+        const col = i >= rows ? 1 : 0;
+        const row = i >= rows ? i - rows : i;
+        const ix = lx + 6 + col * 100;
+        const iy = ly + 22 + row * rowH;
+        ctx.fillStyle = `rgb(${item.rgb[0]},${item.rgb[1]},${item.rgb[2]})`;
+        ctx.fillRect(ix, iy - 7, 8, 8);
+        ctx.fillStyle = '#d8d0ba';
+        ctx.fillText(item.label, ix + 12, iy);
       }
     }
 

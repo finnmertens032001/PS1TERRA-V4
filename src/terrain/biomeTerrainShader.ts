@@ -123,7 +123,11 @@ export function createBiomeTerrainMaterial(
         vec3 sampleBiomeColor(float code, vec2 tileUv, float camDist, float elevM, vec3 wNorm) {
           int b = int(floor(code * 255.0 + 0.5));
           if (b == 1) {
-            vec3 floorC = texture2D(uForestTex, tileUv * 1.1).rgb * 0.9;
+            vec3 floorC = texture2D(uForestTex, tileUv * 1.1).rgb * 0.92;
+            // Subtle packed leaf-litter warmth variation in temperate lowlands
+            float litterPatch = sin(vBiomeWorldPos.x * 0.055) * cos(vBiomeWorldPos.z * 0.048) * 0.5 + 0.5;
+            float temperate = 1.0 - smoothstep(0.35, 0.72, elevM / max(uTreeLineM, 100.0));
+            floorC = mix(floorC, floorC * vec3(1.18, 0.96, 0.76), litterPatch * temperate * 0.42);
             float farB = smoothstep(220.0, 720.0, camDist);
             if (farB > 0.01) {
               vec3 canopy = texture2D(uForestCanopyTex, vBiomeWorldPos.xz * 0.018).rgb;
@@ -135,7 +139,23 @@ export function createBiomeTerrainMaterial(
             return floorC;
           }
           if (b == 2) return texture2D(uGrassTex, tileUv).rgb;
-          if (b == 3) return texture2D(uRockTex, tileUv * 0.85).rgb;
+          if (b == 3) {
+            vec3 rockC = texture2D(uRockTex, tileUv * 0.85).rgb;
+            float slope = 1.0 - clamp(wNorm.y, 0.0, 1.0);
+            float gentleSub = smoothstep(0.24, 0.05, slope) * smoothstep(uTreeLineM * 1.04, uTreeLineM * 0.62, elevM);
+            if (gentleSub > 0.01) {
+              float n1 = sin(vBiomeWorldPos.x * 0.028 + cos(vBiomeWorldPos.z * 0.023)) * cos(vBiomeWorldPos.z * 0.031) * 0.5 + 0.5;
+              float n2 = sin(vBiomeWorldPos.x * 0.095 - vBiomeWorldPos.z * 0.082) * 0.5 + 0.5;
+              float pocket = smoothstep(0.32, 0.72, n1 * 0.72 + n2 * 0.28);
+              vec3 soilMoss = mix(
+                texture2D(uForestTex, tileUv * 1.05).rgb * 0.92,
+                texture2D(uGrassTex, tileUv).rgb * 0.96,
+                n2
+              );
+              rockC = mix(rockC, soilMoss, pocket * gentleSub * 0.68);
+            }
+            return rockC;
+          }
           if (b == 4) return texture2D(uSoilTex, tileUv).rgb;
           if (b == 5) return texture2D(uSandTex, tileUv * 1.15).rgb;
           return texture2D(uGrassTex, tileUv).rgb;
@@ -201,6 +221,9 @@ export function createBiomeTerrainMaterial(
           if (bk01.g > bestW) { bestW = bk01.g; bCode = bk01.r; }
           if (bk11.g > bestW) { bestW = bk11.g; bCode = bk11.r; }
           vec3 bCol = sampleBankColor(bCode, tileUv);
+          // Darken inner wet margin of beaches/shores slightly for realistic wet sand/gravel transition
+          float wetEdge = smoothstep(0.55, 0.96, bW);
+          bCol *= mix(1.0, 0.74, wetEdge);
           col = mix(col, bCol, clamp(bW, 0.0, 1.0));
         }
 
@@ -217,11 +240,12 @@ export function createBiomeTerrainMaterial(
           col = mix(col, cliffCol, cliffMask);
         }
 
-        // High-altitude alpine rock & snow dusting
+        // High-altitude alpine rock & snow dusting (gated against uTreeLineM so sub-treeline ridges stay vegetated)
         float altSpan = max(120.0, uMaxElev - uMinElev);
         float highNorm = (elevM - uMinElev) / altSpan;
-        float alpineRock = smoothstep(0.76, 0.94, highNorm) * (1.0 - cliffMask * 0.5);
-        if (alpineRock > 0.01 && elevM > 900.0) {
+        float treeGate = smoothstep(uTreeLineM * 0.86, uTreeLineM * 1.08, elevM);
+        float alpineRock = smoothstep(0.76, 0.94, highNorm) * treeGate * (1.0 - cliffMask * 0.5);
+        if (alpineRock > 0.01) {
           col = mix(col, texture2D(uRockTex, tileUv * 0.7).rgb * 1.05, alpineRock * 0.55);
         }
         float snowMask = smoothstep(uTreeLineM + 80.0, uTreeLineM + 420.0, elevM) * smoothstep(0.38, 0.12, slope);

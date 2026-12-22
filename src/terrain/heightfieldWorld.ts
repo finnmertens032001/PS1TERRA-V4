@@ -11,18 +11,36 @@
 
 import * as THREE from 'three';
 import type { AppConfig } from '../config';
-import { clamp } from '../core/math';
+import { clamp, lerp } from '../core/math';
 import { fbm2D, hash2D } from '../core/noise';
 import type { PsxSharedUniforms } from '../style/psxShaderChunks';
+import type { FoliageTextureSet } from '../textures/foliage';
 import type { GroundTextureSet } from '../textures/ground';
 import type { WaterTextureSet } from '../textures/water';
 import {
+  classifyForestType,
+  computeEdgeDensityFactor,
+  computeForestEdgeDistanceM,
+  estimateTemperatureAndMoisture,
+  estimateTreeLineM,
+  findSafeSpawn,
+  FOREST_TYPE_ALPINE,
+  FOREST_TYPE_BOREAL,
+  FOREST_TYPE_BROADLEAF,
+  FOREST_TYPE_NONE,
+  FOREST_TYPE_PINE_HEATH,
+  FOREST_TYPE_RIPARIAN,
+  type SafeSpawnPoint,
+} from '../world/biomeEcology';
+import {
   FOREST_FIELD_SIZE,
+  sampleForestFieldUV,
   SPECIES_BIRCH,
   SPECIES_BROADLEAF,
   SPECIES_CONIFER,
   SPECIES_DWARF_PINE,
-  SPECIES_NONE,
+  SPECIES_PINE,
+  SPECIES_WILLOW,
   type ForestField,
 } from '../world/forestField';
 import { createBiomeTerrainMaterial } from './biomeTerrainShader';
@@ -35,9 +53,16 @@ import { sampleWaterSdfWorld } from './waterSdf';
 import { indexWaterTiles, sampleWaterTilesWithMargin, WATER_EDGE_TUCK_M } from './waterTiles';
 import { validateWater, type WaterValidationResult } from './waterValidator';
 import {
+  BANK_GRAVEL,
+  BANK_MUD,
   BANK_REEDS,
+  BANK_SAND,
   BIOME_FOREST,
+  BIOME_GRASS,
+  BIOME_ROCK,
+  BIOME_SOIL,
   BIOME_WATER,
+  type BankCode,
   type GeneratedMapData,
   type WaterTile,
 } from './mapTypes';
@@ -88,6 +113,7 @@ export class HeightfieldWorld {
   private readonly borderGroup = new THREE.Group();
   private readonly sampler: HeightSampler;
   private readonly groundTex: GroundTextureSet;
+  private readonly foliageTex: FoliageTextureSet | null;
   private readonly cliffTex: THREE.Texture;
   private readonly waterTex: WaterTextureSet;
   private readonly shared: PsxSharedUniforms;
@@ -97,12 +123,15 @@ export class HeightfieldWorld {
   private riverFlowGrid = new Map<number, RiverFlowSeg[]>();
   private flowGridPerSide = 1;
   private map: GeneratedMapData | null = null;
+  private forestField: ForestField | null = null;
   private biomeTex: THREE.DataTexture | null = null;
   private bankTex: THREE.DataTexture | null = null;
   private tintTex: THREE.DataTexture | null = null;
   private terrainMat: THREE.MeshLambertMaterial | null = null;
   private waterMat: THREE.MeshLambertMaterial | null = null;
   private reedMesh: THREE.InstancedMesh | null = null;
+  private sedgeMesh: THREE.InstancedMesh | null = null;
+  private driftwoodMesh: THREE.InstancedMesh | null = null;
   private violationMesh: THREE.InstancedMesh | null = null;
   private violationsVisible = false;
   private lastValidation: WaterValidationResult | null = null;
@@ -118,9 +147,11 @@ export class HeightfieldWorld {
     cliffTex: THREE.Texture,
     waterTex: WaterTextureSet,
     shared: PsxSharedUniforms,
+    foliageTex?: FoliageTextureSet,
   ) {
     this.sampler = sampler;
     this.groundTex = groundTex;
+    this.foliageTex = foliageTex ?? null;
     this.cliffTex = cliffTex;
     this.waterTex = waterTex;
     this.shared = shared;
@@ -148,7 +179,7 @@ export class HeightfieldWorld {
     this.group.visible = v;
   }
 
-  loadMap(data: GeneratedMapData, cfg: AppConfig): ForestField {
+  loadMap(data: GeneratedMapData, _cfg: AppConfig): ForestField {
     this.clear();
     this.map = data;
     this.sampler.clear();
@@ -279,7 +310,11 @@ export class HeightfieldWorld {
       this.refreshViolationMarkers();
     }
 
-    return this.buildForestFieldFromBiomeMask(data, cfg.TREE_LINE_M);
+    const treeLineM = estimateTreeLineM(data.params.lat);
+    this.shared.uTreeLineM.value = treeLineM;
+    const field = this.buildForestFieldFromBiomeMask(data, treeLineM);
+    this.forestField = field;
+    return field;
   }
 
   private buildChunkMesh(
@@ -467,57 +502,153 @@ export class HeightfieldWorld {
   }
 
   private buildReedTufts(data: GeneratedMapData): void {
-    // Scatter lightweight low-poly reed tufts along calm shallow BANK_REEDS cells
-    const candidates: Array<{ x: number; y: number; z: number; s: number; r: number }> = [];
-    const step = Math.max(2, Math.floor(data.gridSize / 160));
+    // Grounded shoreline ecosystem: reeds/cattails in BANK_REEDS, sedge tussocks along moist banks,
+    // and sparse weathered driftwood logs on sandy/gravelly beaches.
+    const reedCandidates: Array<{ x: number; y: number; z: number; s: number; r: number }> = [];
+    const sedgeCandidates: Array<{ x: number; y: number; z: number; s: number; r: number }> = [];
+    const driftCandidates: Array<{ x: number; y: number; z: number; len: number; rad: number; r: number }> = [];
+    const step = Math.max(2, Math.floor(data.gridSize / 190));
     const half = data.halfM;
+    const MAX_SEDGE = 1200;
+    const MAX_DRIFT = 220;
 
     for (let iz = 1; iz < data.gridSize - 1; iz += step) {
-      const wz = -half + (iz / (data.gridSize - 1)) * data.sizeM;
+      const wzBase = -half + (iz / (data.gridSize - 1)) * data.sizeM;
       const row = iz * data.gridSize;
       for (let ix = 1; ix < data.gridSize - 1; ix += step) {
         const idx = row + ix;
-        if (data.bankMask[idx] !== BANK_REEDS || data.bankWeight[idx] < 140) continue;
+        const bW = data.bankWeight[idx];
+        if (bW < 110) continue;
+        const bank = data.bankMask[idx];
         const n = hash2D(ix, iz, 9137);
-        if (n < 0.35) continue;
-        const wx = -half + (ix / (data.gridSize - 1)) * data.sizeM + (n - 0.5) * 4;
-        const y = data.heights[idx];
-        candidates.push({
-          x: wx,
-          y,
-          z: wz + (hash2D(ix + 7, iz + 3, 9151) - 0.5) * 4,
-          s: 0.75 + hash2D(ix, iz + 11, 9161) * 0.85,
-          r: hash2D(ix + 5, iz, 9173) * Math.PI * 2,
-        });
-        if (candidates.length >= MAX_REED_TUFTS) break;
+        const wx = -half + (ix / (data.gridSize - 1)) * data.sizeM + (n - 0.5) * 4.5;
+        const wz = wzBase + (hash2D(ix + 7, iz + 3, 9151) - 0.5) * 4.5;
+        const y = this.sampler.heightAt(wx, wz) ?? sampleHeightfieldWorld(data.heights, data.gridSize, data.sizeM, wx, wz);
+        const wSample = this.getWaterAt(wx, wz);
+        const wSurf = wSample ? wSample.surfaceY : null;
+
+        if (bank === BANK_REEDS && bW >= 135 && reedCandidates.length < MAX_REED_TUFTS) {
+          // Only ground reeds right in shallow water or damp bank edge (never floating!)
+          if (wSurf !== null && (y < wSurf - 0.48 || y > wSurf + 0.85)) continue;
+          if (n < 0.30) continue;
+          reedCandidates.push({
+            x: wx,
+            y: y - 0.10,
+            z: wz,
+            s: 0.9 + hash2D(ix, iz + 11, 9161) * 0.95,
+            r: hash2D(ix + 5, iz, 9173) * Math.PI * 2,
+          });
+        } else if (
+          (bank === BANK_REEDS || bank === BANK_MUD || bank === BANK_SAND) &&
+          bW >= 120 &&
+          wSample === null &&
+          sedgeCandidates.length < MAX_SEDGE
+        ) {
+          const sdfD = this.getWaterSignedDistance(wx, wz);
+          if (sdfD < 0.6 || sdfD > 9.5) continue;
+          const threshold = bank === BANK_SAND ? 0.72 : 0.46;
+          if (n < threshold) continue;
+          sedgeCandidates.push({
+            x: wx,
+            y: y - 0.08,
+            z: wz,
+            s: 0.65 + hash2D(ix + 13, iz, 9203) * 0.75,
+            r: hash2D(ix, iz + 17, 9221) * Math.PI * 2,
+          });
+        } else if (
+          (bank === BANK_SAND || bank === BANK_GRAVEL) &&
+          wSample === null &&
+          driftCandidates.length < MAX_DRIFT
+        ) {
+          const sdfD = this.getWaterSignedDistance(wx, wz);
+          if (sdfD < 1.5 || sdfD > 8.0 || n < 0.91) continue;
+          driftCandidates.push({
+            x: wx,
+            y,
+            z: wz,
+            len: 2.2 + hash2D(ix + 19, iz + 3, 9311) * 3.0,
+            rad: 0.12 + hash2D(ix, iz + 23, 9323) * 0.14,
+            r: hash2D(ix + 3, iz + 29, 9337) * Math.PI * 2,
+          });
+        }
       }
-      if (candidates.length >= MAX_REED_TUFTS) break;
     }
 
-    if (candidates.length === 0) return;
-
-    // Two crossed thin vertical blades per tuft (12 tris total -> super fast PS1 silhouette)
-    const bladeGeo = new THREE.PlaneGeometry(0.9, 1.5, 1, 1);
-    bladeGeo.translate(0, 0.72, 0);
-    const bladeMat = new THREE.MeshLambertMaterial({
-      color: 0x7a8a44,
-      side: THREE.DoubleSide,
-    });
-    this.reedMesh = new THREE.InstancedMesh(bladeGeo, bladeMat, candidates.length * 2);
     const dummy = new THREE.Object3D();
-    let ptr = 0;
-    for (const c of candidates) {
-      dummy.position.set(c.x, c.y, c.z);
-      dummy.scale.set(c.s, c.s, c.s);
-      dummy.rotation.set(0, c.r, 0);
-      dummy.updateMatrix();
-      this.reedMesh.setMatrixAt(ptr++, dummy.matrix);
-      dummy.rotation.set(0, c.r + Math.PI * 0.5, 0);
-      dummy.updateMatrix();
-      this.reedMesh.setMatrixAt(ptr++, dummy.matrix);
+
+    if (reedCandidates.length > 0) {
+      const bladeGeo = new THREE.PlaneGeometry(1.1, 1.85, 1, 1);
+      bladeGeo.translate(0, 0.88, 0);
+      const bladeMat = this.foliageTex
+        ? new THREE.MeshLambertMaterial({
+            map: this.foliageTex.shoreReed,
+            alphaTest: 0.45,
+            side: THREE.DoubleSide,
+          })
+        : new THREE.MeshLambertMaterial({
+            color: 0x7a8a44,
+            side: THREE.DoubleSide,
+          });
+      this.reedMesh = new THREE.InstancedMesh(bladeGeo, bladeMat, reedCandidates.length * 2);
+      let ptr = 0;
+      for (const c of reedCandidates) {
+        dummy.position.set(c.x, c.y, c.z);
+        dummy.scale.set(c.s, c.s, c.s);
+        dummy.rotation.set(0, c.r, 0);
+        dummy.updateMatrix();
+        this.reedMesh.setMatrixAt(ptr++, dummy.matrix);
+        dummy.rotation.set(0, c.r + Math.PI * 0.5, 0);
+        dummy.updateMatrix();
+        this.reedMesh.setMatrixAt(ptr++, dummy.matrix);
+      }
+      this.reedMesh.instanceMatrix.needsUpdate = true;
+      this.reedGroup.add(this.reedMesh);
     }
-    this.reedMesh.instanceMatrix.needsUpdate = true;
-    this.reedGroup.add(this.reedMesh);
+
+    if (sedgeCandidates.length > 0) {
+      const sedgeGeo = new THREE.PlaneGeometry(1.0, 1.0, 1, 1);
+      sedgeGeo.translate(0, 0.48, 0);
+      const sedgeMat = this.foliageTex
+        ? new THREE.MeshLambertMaterial({
+            map: this.foliageTex.sedge,
+            alphaTest: 0.45,
+            side: THREE.DoubleSide,
+          })
+        : new THREE.MeshLambertMaterial({
+            color: 0x6b7c3e,
+            side: THREE.DoubleSide,
+          });
+      this.sedgeMesh = new THREE.InstancedMesh(sedgeGeo, sedgeMat, sedgeCandidates.length * 2);
+      let ptr = 0;
+      for (const c of sedgeCandidates) {
+        dummy.position.set(c.x, c.y, c.z);
+        dummy.scale.set(c.s, c.s, c.s);
+        dummy.rotation.set(0, c.r, 0);
+        dummy.updateMatrix();
+        this.sedgeMesh.setMatrixAt(ptr++, dummy.matrix);
+        dummy.rotation.set(0, c.r + Math.PI * 0.5, 0);
+        dummy.updateMatrix();
+        this.sedgeMesh.setMatrixAt(ptr++, dummy.matrix);
+      }
+      this.sedgeMesh.instanceMatrix.needsUpdate = true;
+      this.reedGroup.add(this.sedgeMesh);
+    }
+
+    if (driftCandidates.length > 0) {
+      const logGeo = new THREE.CylinderGeometry(0.75, 1.0, 1.0, 5, 1, false);
+      const logMat = new THREE.MeshLambertMaterial({ color: 0x7a6c58 });
+      this.driftwoodMesh = new THREE.InstancedMesh(logGeo, logMat, driftCandidates.length);
+      for (let i = 0; i < driftCandidates.length; i++) {
+        const c = driftCandidates[i];
+        dummy.position.set(c.x, c.y + c.rad * 0.42, c.z);
+        dummy.rotation.set(0, c.r, Math.PI * 0.5);
+        dummy.scale.set(c.rad, c.len, c.rad);
+        dummy.updateMatrix();
+        this.driftwoodMesh.setMatrixAt(i, dummy.matrix);
+      }
+      this.driftwoodMesh.instanceMatrix.needsUpdate = true;
+      this.reedGroup.add(this.driftwoodMesh);
+    }
   }
 
   private buildBorderWalls(data: GeneratedMapData): void {
@@ -540,53 +671,228 @@ export class HeightfieldWorld {
   private buildForestFieldFromBiomeMask(data: GeneratedMapData, treeLineM: number): ForestField {
     const n = FOREST_FIELD_SIZE;
     const total = n * n;
+    const cellM = data.sizeM / Math.max(1, n - 1);
     const density = new Uint8Array(total);
     const species = new Uint8Array(total);
     const heightScale = new Uint8Array(total);
     const shrubDensity = new Uint8Array(total);
+    const forestType = new Uint8Array(total);
+    const isForest = new Uint8Array(total);
+    const elevArr = new Float32Array(total);
+    const sdfArr = new Float32Array(total);
+    const bankArr = new Uint8Array(total);
+    const absLat = Math.abs(data.params.lat);
+
+    const gs = data.gridSize;
+    const slopeStepCells = Math.max(1, Math.round(8 / Math.max(1, data.spacingM)));
+    const smooth01 = (e0: number, e1: number, x: number) => {
+      const t = clamp((x - e0) / Math.max(1e-5, e1 - e0), 0, 1);
+      return t * t * (3 - 2 * t);
+    };
+    const slopeArr = new Float32Array(total);
+    const northArr = new Float32Array(total);
+
+    // Pass 1: mark eligible forest cells & cache elevation/water distance/slope
+    for (let z = 0; z < n; z++) {
+      const wz = -data.halfM + ((z + 0.5) / n) * data.sizeM;
+      const sz = Math.min(gs - 1, Math.round((z / (n - 1)) * (gs - 1)));
+      const szN = Math.max(0, sz - slopeStepCells);
+      const szS = Math.min(gs - 1, sz + slopeStepCells);
+      const dyFineM = Math.max(1, (szS - szN) * data.spacingM);
+      for (let x = 0; x < n; x++) {
+        const wx = -data.halfM + ((x + 0.5) / n) * data.sizeM;
+        const sx = Math.min(gs - 1, Math.round((x / (n - 1)) * (gs - 1)));
+        const idx = z * n + x;
+        const sIdx = sz * gs + sx;
+        const b = data.biomeMask[sIdx];
+        const wSurf = data.activeWaterSurface[sIdx];
+        const elev = sampleHeightfieldWorld(data.heights, gs, data.sizeM, wx, wz);
+        const sdfD =
+          data.waterTileMeta
+            ? sampleWaterTilesWithMargin(data.waterTileMeta, this.waterTileMap, wx, wz, 24)
+            : data.waterSdf && data.waterSdfSize >= 8
+              ? sampleWaterSdfWorld(data.waterSdf, data.waterSdfSize, data.sizeM, wx, wz)
+              : Infinity;
+        elevArr[idx] = elev;
+        sdfArr[idx] = sdfD;
+        bankArr[idx] = data.bankMask[sIdx];
+
+        const sxW = Math.max(0, sx - slopeStepCells);
+        const sxE = Math.min(gs - 1, sx + slopeStepCells);
+        const dxFineM = Math.max(1, (sxE - sxW) * data.spacingM);
+        const dhdx = (data.heights[sz * gs + sxE] - data.heights[sz * gs + sxW]) / dxFineM;
+        const dhdz = (data.heights[szS * gs + sx] - data.heights[szN * gs + sx]) / dyFineM;
+        const gradMag = Math.hypot(dhdx, dhdz);
+        const slopeDeg = (Math.atan(gradMag) * 180) / Math.PI;
+        slopeArr[idx] = slopeDeg;
+        northArr[idx] = gradMag > 0.08 ? clamp(dhdz / Math.max(0.08, gradMag), -1, 1) : 0;
+
+        // Never spawn forest cells inside water, wet beaches, steep stone cliffs, or above treeline
+        if (b === BIOME_WATER || !Number.isNaN(wSurf) || sdfD < 8.5 || elev >= treeLineM || slopeDeg >= 32) {
+          continue;
+        }
+        if (b === BIOME_FOREST && data.bankWeight[sIdx] <= 95) {
+          isForest[idx] = 1;
+        }
+      }
+    }
+
+    // Pass 2: true edge-to-core distance transform (sparse edge -> thick core)
+    const edgeDistM = computeForestEdgeDistanceM(isForest, n, cellM);
     let sum = 0;
 
     for (let z = 0; z < n; z++) {
       const wz = -data.halfM + ((z + 0.5) / n) * data.sizeM;
-      const sz = Math.min(data.gridSize - 1, Math.round((z / (n - 1)) * (data.gridSize - 1)));
+      const sz = Math.min(gs - 1, Math.round((z / (n - 1)) * (gs - 1)));
       for (let x = 0; x < n; x++) {
         const wx = -data.halfM + ((x + 0.5) / n) * data.sizeM;
-        const sx = Math.min(data.gridSize - 1, Math.round((x / (n - 1)) * (data.gridSize - 1)));
         const idx = z * n + x;
-        const b = data.biomeMask[sz * data.gridSize + sx];
-        const wSurf = data.activeWaterSurface[sz * data.gridSize + sx];
-        const elev = sampleHeightfieldWorld(data.heights, data.gridSize, data.sizeM, wx, wz);
-        const sdfD =
-          data.waterTileMeta
-            ? sampleWaterTilesWithMargin(data.waterTileMeta, this.waterTileMap, wx, wz, 16)
-            : data.waterSdf && data.waterSdfSize >= 8
-              ? sampleWaterSdfWorld(data.waterSdf, data.waterSdfSize, data.sizeM, wx, wz)
-              : Infinity;
-        // Never spawn forest cells inside water, on beaches, or within canopy overhang margin
-        if (
-          b === BIOME_WATER ||
-          !Number.isNaN(wSurf) ||
-          sdfD < 10 ||
-          data.bankWeight[sz * data.gridSize + sx] > 90 ||
-          elev >= treeLineM
-        ) {
+        const sx = Math.min(gs - 1, Math.round((x / (n - 1)) * (gs - 1)));
+        const sIdx = sz * gs + sx;
+        const b = data.biomeMask[sIdx];
+        const wSurf = data.activeWaterSurface[sIdx];
+        const elev = elevArr[idx];
+        const sdfD = sdfArr[idx];
+        const slopeDeg = slopeArr[idx];
+        const northFacing = northArr[idx];
+
+        if (slopeDeg >= 32) {
           continue;
         }
 
-        const noise = fbm2D(wx * 0.004, wz * 0.004, 3, 5119);
-        if (b === BIOME_FOREST) {
-          const d = clamp(0.62 + noise * 0.36, 0.45, 0.98);
-          density[idx] = Math.round(d * 255);
-          shrubDensity[idx] = Math.round(clamp(0.35 + (1 - d) * 0.5, 0.25, 0.85) * 255);
+        if (!isForest[idx]) {
+          // Sparse riparian willow/alder fringe right behind moist river/lake banks
+          const bank = bankArr[idx] as BankCode;
+          if (
+            sdfD >= 5.2 &&
+            sdfD <= 17.5 &&
+            elev < treeLineM * 0.72 &&
+            (bank === BANK_MUD || bank === BANK_REEDS || bank === BANK_SAND)
+          ) {
+            const rn = fbm2D(wx * 0.012, wz * 0.012, 2, 6143);
+            if (rn > 0.56) {
+              const rd = clamp((rn - 0.56) * 0.85, 0.08, 0.28);
+              density[idx] = Math.round(rd * 255);
+              species[idx] = SPECIES_WILLOW;
+              forestType[idx] = FOREST_TYPE_RIPARIAN;
+              heightScale[idx] = Math.round(clamp(0.45 + rn * 0.35, 0.25, 0.85) * 255);
+              shrubDensity[idx] = Math.round(clamp(0.42 + rn * 0.32, 0.25, 0.78) * 255);
+              sum += rd;
+            }
+            continue;
+          }
+
+          // Skip wet cells, water margins, steep cliffs, and anything above timberline
+          if (b === BIOME_WATER || !Number.isNaN(wSurf) || sdfD < 8.5 || elev >= treeLineM || data.bankWeight[sIdx] > 95) {
+            continue;
+          }
+
           const altRatio = elev / Math.max(100, treeLineM);
-          if (altRatio >= 0.82) species[idx] = SPECIES_DWARF_PINE;
-          else if (altRatio >= 0.50) species[idx] = noise > 0.78 ? SPECIES_BIRCH : SPECIES_CONIFER;
-          else species[idx] = noise < 0.42 ? SPECIES_CONIFER : noise > 0.72 ? SPECIES_BIRCH : SPECIES_BROADLEAF;
-          heightScale[idx] = Math.round(clamp(0.55 + noise * 0.4, 0.25, 0.95) * 255);
-          sum += d;
-        } else {
-          species[idx] = SPECIES_NONE;
+          const pocket = fbm2D(wx * 0.0045, wz * 0.0045, 3, 7309);
+          const micro = fbm2D(wx * 0.015, wz * 0.015, 2, 7411);
+
+          // Gentle rocky mountain tops & ledges below treeline: patchy conifers, krummholz & mountain grass
+          if (b === BIOME_ROCK && slopeDeg < 31) {
+            const slopeEase = clamp((31 - slopeDeg) / 18, 0, 1);
+            const altEase = 1 - smooth01(0.76, 1.0, altRatio);
+            if (pocket > 0.34 && slopeDeg < 29) {
+              const fType = altRatio > 0.80 ? FOREST_TYPE_ALPINE : (pocket > 0.56 ? FOREST_TYPE_BOREAL : FOREST_TYPE_PINE_HEATH);
+              forestType[idx] = fType;
+              species[idx] =
+                altRatio > 0.82
+                  ? SPECIES_DWARF_PINE
+                  : micro > 0.58 && altRatio > 0.52
+                    ? SPECIES_CONIFER
+                    : SPECIES_PINE;
+              const d = clamp((0.16 + (pocket - 0.34) * 0.95) * slopeEase * lerp(0.45, 1.0, altEase), 0.06, 0.62);
+              density[idx] = Math.round(d * 255);
+              heightScale[idx] = Math.round(clamp((0.36 + micro * 0.38) * lerp(0.55, 1.0, altEase), 0.22, 0.86) * 255);
+              shrubDensity[idx] = Math.round(clamp((0.42 + micro * 0.34) * slopeEase, 0.22, 0.82) * 255);
+              sum += d;
+            } else if (slopeDeg < 26) {
+              // Exposed rocky slab crevices: lone wind-swept pines + alpine grass tufts
+              forestType[idx] = FOREST_TYPE_ALPINE;
+              species[idx] = altRatio > 0.72 ? SPECIES_DWARF_PINE : SPECIES_PINE;
+              const d = clamp((0.03 + micro * 0.07) * slopeEase, 0.02, 0.11);
+              density[idx] = Math.round(d * 255);
+              heightScale[idx] = Math.round(clamp(0.28 + micro * 0.30, 0.20, 0.62) * 255);
+              shrubDensity[idx] = Math.round(clamp((0.26 + micro * 0.28) * slopeEase, 0.14, 0.54) * 255);
+              sum += d;
+            }
+            continue;
+          }
+
+          // Open meadows & clearings (BIOME_GRASS / BIOME_SOIL): meadow grass, bushes & light scattered copses
+          if ((b === BIOME_GRASS || b === BIOME_SOIL) && slopeDeg < 32) {
+            const slopeEase = clamp((32 - slopeDeg) / 18, 0, 1);
+            const sp = altRatio > 0.76 ? SPECIES_DWARF_PINE : altRatio > 0.42 ? SPECIES_PINE : micro > 0.55 ? SPECIES_BIRCH : SPECIES_BROADLEAF;
+            species[idx] = sp;
+            forestType[idx] = FOREST_TYPE_NONE;
+            const d = pocket > 0.52 ? clamp((pocket - 0.52) * 0.34 * slopeEase, 0.03, 0.16) : 0.015;
+            density[idx] = Math.round(d * 255);
+            heightScale[idx] = Math.round(clamp(0.42 + micro * 0.34, 0.24, 0.80) * 255);
+            shrubDensity[idx] = Math.round(clamp((0.28 + micro * 0.34) * slopeEase, 0.20, 0.64) * 255);
+            sum += d;
+          }
+          continue;
         }
+
+        const noise = fbm2D(wx * 0.0028, wz * 0.0028, 3, 5119);
+        const detail = fbm2D(wx * 0.009, wz * 0.009, 2, 5237);
+        const edgeMult = computeEdgeDensityFactor(edgeDistM[idx], 74);
+        const slopeEase = slopeDeg > 24 ? clamp((32 - slopeDeg) / 8, 0, 1) : 1;
+        // Core reaches 0.72..0.96, edge stays open at ~0.12..0.24, tapering off before steep cliffs
+        const rawD = clamp(0.68 + noise * 0.28 + (detail - 0.5) * 0.14, 0.45, 0.98);
+        const d = clamp(rawD * edgeMult * slopeEase, 0, 0.98);
+        if (d < 0.02) {
+          continue;
+        }
+        density[idx] = Math.round(d * 255);
+
+        // Undergrowth is richer inside mature forest cores and along shrubby forest edges
+        const shrub = (edgeMult > 0.45
+          ? clamp(0.50 + edgeMult * 0.42 + (detail - 0.5) * 0.22, 0.35, 0.95)
+          : clamp(0.36 + (1 - edgeMult) * 0.28 + (detail - 0.5) * 0.2, 0.22, 0.74)) * slopeEase;
+        shrubDensity[idx] = Math.round(shrub * 255);
+
+        const altRatio = elev / Math.max(100, treeLineM);
+        const climate = estimateTemperatureAndMoisture({
+          absLat,
+          altRatio,
+          northFacing,
+          waterDistM: sdfD,
+          slopeDeg,
+          noise,
+        });
+        const fType = classifyForestType({
+          tempNorm: climate.tempNorm,
+          moistureNorm: climate.moistureNorm,
+          altRatio,
+          waterDistM: sdfD,
+          noise,
+          bankType: bankArr[idx] as BankCode,
+        });
+        forestType[idx] = fType;
+
+        if (fType === FOREST_TYPE_ALPINE) {
+          species[idx] = SPECIES_DWARF_PINE;
+        } else if (fType === FOREST_TYPE_RIPARIAN) {
+          species[idx] = detail > 0.5 ? SPECIES_WILLOW : SPECIES_BIRCH;
+        } else if (fType === FOREST_TYPE_BOREAL) {
+          species[idx] = detail > 0.80 ? SPECIES_BIRCH : SPECIES_CONIFER;
+        } else if (fType === FOREST_TYPE_PINE_HEATH) {
+          species[idx] = detail > 0.74 ? SPECIES_BIRCH : SPECIES_PINE;
+        } else if (fType === FOREST_TYPE_BROADLEAF) {
+          species[idx] = detail > 0.76 ? SPECIES_BIRCH : SPECIES_BROADLEAF;
+        } else {
+          // Mixed forest
+          species[idx] = detail < 0.36 ? SPECIES_CONIFER : detail > 0.74 ? SPECIES_BIRCH : detail > 0.62 ? SPECIES_PINE : SPECIES_BROADLEAF;
+        }
+
+        // Tallest trees grow deeper inside fertile cores; edge trees are younger/shorter
+        const edgeH = 0.65 + edgeMult * 0.35;
+        heightScale[idx] = Math.round(clamp((0.46 + noise * 0.44) * edgeH, 0.22, 0.96) * 255);
+        sum += d;
       }
     }
 
@@ -597,8 +903,39 @@ export class HeightfieldWorld {
       species,
       heightScale,
       shrubDensity,
+      forestType,
       coverage: sum / total,
     };
+  }
+
+  /**
+   * Returns a guaranteed dry, gentle, non-dense spawn point for the loaded generated map.
+   */
+  getSafeSpawnPoint(): SafeSpawnPoint {
+    const d = this.map;
+    if (!d) {
+      return { x: 0, z: 0, y: this.sampler.heightAt(0, 0) ?? 0, inClearing: false };
+    }
+    const field = this.forestField;
+    return findSafeSpawn({
+      halfM: d.halfM,
+      originX: 0,
+      originZ: 0,
+      stepM: 18,
+      minWaterDistM: 10,
+      maxForestDensity: 0.28,
+      maxSlopeDeg: 24,
+      getHeight: (x, z) =>
+        this.sampler.heightAt(x, z) ?? sampleHeightfieldWorld(d.heights, d.gridSize, d.sizeM, x, z),
+      isInWater: (x, z) => this.getWaterAt(x, z) !== null,
+      getWaterDistM: (x, z) => this.getWaterSignedDistance(x, z),
+      getForestDensity: (x, z) => {
+        if (!field) return 0;
+        const u = clamp((x + d.halfM) / d.sizeM, 0, 1);
+        const v = clamp((z + d.halfM) / d.sizeM, 0, 1);
+        return sampleForestFieldUV(field, u, v).density;
+      },
+    });
   }
 
   update(playerX: number, playerZ: number, dt: number): void {
@@ -946,6 +1283,18 @@ export class HeightfieldWorld {
       (this.reedMesh.material as THREE.Material).dispose();
       this.reedMesh = null;
     }
+    if (this.sedgeMesh) {
+      this.reedGroup.remove(this.sedgeMesh);
+      this.sedgeMesh.geometry.dispose();
+      (this.sedgeMesh.material as THREE.Material).dispose();
+      this.sedgeMesh = null;
+    }
+    if (this.driftwoodMesh) {
+      this.reedGroup.remove(this.driftwoodMesh);
+      this.driftwoodMesh.geometry.dispose();
+      (this.driftwoodMesh.material as THREE.Material).dispose();
+      this.driftwoodMesh = null;
+    }
     if (this.violationMesh) {
       this.group.remove(this.violationMesh);
       this.violationMesh.geometry.dispose();
@@ -970,6 +1319,7 @@ export class HeightfieldWorld {
     this.tintTex?.dispose();
     this.tintTex = null;
     this.map = null;
+    this.forestField = null;
     this.totalTris = 0;
   }
 

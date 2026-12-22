@@ -7,6 +7,7 @@
  * Live Web Worker preview updates (<300 ms) with request coalescing.
  */
 
+import { CONFIG } from '../config';
 import { parseCoordinates } from '../core/geo';
 import { downloadSquareArea } from '../data/areaLoader';
 import { searchPlaceNominatim, type PlaceSearchResult } from '../data/nominatim';
@@ -26,7 +27,8 @@ import {
   type UserWaterEdit,
 } from '../terrain/mapTypes';
 import type { MapWorkerRequest, MapWorkerResponse } from '../terrain/mapWorker';
-import { MapEditor2D, type MapEditorTool } from './mapEditor2d';
+import { estimateTreeLineM } from '../world/biomeEcology';
+import { MapEditor2D, type MapEditorTool, type MapViewMode } from './mapEditor2d';
 import { Preview3D } from './preview3d';
 
 export interface MapGeneratorCallbacks {
@@ -53,6 +55,7 @@ export class MapGeneratorScreen {
   private readonly undoBtn: HTMLButtonElement;
   private readonly deleteBtn: HTMLButtonElement;
   private readonly resetViewBtn: HTMLButtonElement;
+  private readonly biomeViewBtn: HTMLButtonElement;
   private readonly inspectorEl: HTMLElement;
   private readonly emptyHint: HTMLElement;
   private readonly progressWrap: HTMLElement;
@@ -89,6 +92,7 @@ export class MapGeneratorScreen {
   private riverOverrides: Record<number, RiverClassOverride> = {};
   private editMetas: UserEditMeta[] = [];
   private activeTool: MapEditorTool = 'select';
+  private viewMode: MapViewMode = 'relief';
   private draftCount = 0;
   private busy = false;
   private abortCtrl: AbortController | null = null;
@@ -229,7 +233,26 @@ export class MapGeneratorScreen {
     this.deleteBtn.className = 'cursor-pointer border border-[#7c4134] bg-[#2b1a16] px-2 py-1 text-[10px] uppercase tracking-wider text-[#e8a192] hover:bg-[#3c241f] disabled:cursor-not-allowed disabled:opacity-40';
     this.deleteBtn.addEventListener('click', () => this.handleDeleteSelected());
 
-    this.toolBarEl.append(this.finishBtn, this.resetViewBtn, this.undoBtn, this.deleteBtn);
+    this.biomeViewBtn = document.createElement('button');
+    this.biomeViewBtn.type = 'button';
+    this.biomeViewBtn.textContent = 'Biome View';
+    this.biomeViewBtn.title = 'Toggle Biome & Forest Density view (light edge -> dark core)';
+    this.biomeViewBtn.className = 'cursor-pointer border border-[#4f483b] bg-[#221f19] px-2 py-1 text-[10px] uppercase tracking-wider text-[#c7bfa8] hover:bg-[#312c22]';
+    this.biomeViewBtn.addEventListener('click', () => {
+      this.viewMode = this.viewMode === 'relief' ? 'biome' : 'relief';
+      const active = this.viewMode === 'biome';
+      this.biomeViewBtn.className = active
+        ? 'cursor-pointer border border-[#7ea862] bg-[#22341b] px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-[#c4eab0]'
+        : 'cursor-pointer border border-[#4f483b] bg-[#221f19] px-2 py-1 text-[10px] uppercase tracking-wider text-[#c7bfa8] hover:bg-[#312c22]';
+      this.editor2d?.setViewMode(this.viewMode);
+      const treeLineM = estimateTreeLineM(this.currentLat);
+      this.preview?.setViewMode(this.viewMode, this.currentLat, treeLineM);
+      if (this.lastPreview) {
+        this.editor2d?.setBiomePreview(this.lastPreview, this.currentLat, treeLineM);
+      }
+    });
+
+    this.toolBarEl.append(this.finishBtn, this.biomeViewBtn, this.resetViewBtn, this.undoBtn, this.deleteBtn);
     left.appendChild(this.toolBarEl);
 
     this.inspectorEl = document.createElement('div');
@@ -957,7 +980,9 @@ export class MapGeneratorScreen {
           const elapsedMs = Math.round(performance.now() - this.lastPreviewStartMs);
           this.previewTimingEl.textContent = `${msg.preview.rivers.length} rivers · ${msg.preview.lakes.length} lakes · ${elapsedMs}ms`;
           this.previewTimingEl.classList.remove('hidden');
-          this.preview?.applyPreviewData(msg.preview);
+          const treeLineM = estimateTreeLineM(this.currentLat);
+          this.preview?.applyPreviewData(msg.preview, this.currentLat, treeLineM);
+          this.editor2d?.setBiomePreview(msg.preview, this.currentLat, treeLineM);
           this.editor2d?.setComputedWater(msg.preview.rivers, msg.preview.lakes ?? [], this.editMetas);
           const active = document.activeElement as HTMLInputElement | null;
           const draggingInspectorSlider =
@@ -1156,9 +1181,11 @@ export class MapGeneratorScreen {
       this.seaCtrl.input.max = String(Math.min(2000, Math.max(200, elevSpan)));
       this.sizeCtrl.valEl.textContent = `${this.mapSizeKm}×${this.mapSizeKm} km`;
       this.emptyHint.classList.add('hidden');
-      this.preview?.applyPreviewData(res.preview);
+      const treeLineM = estimateTreeLineM(this.currentLat);
+      this.preview?.applyPreviewData(res.preview, this.currentLat, treeLineM);
       this.preview?.setSelectedWater(this.selectedEditIds, this.selectedAutoRiverIds);
       if (this.coarseRelief) this.editor2d?.setRelief(this.coarseRelief, this.mapSizeKm * 1000);
+      this.editor2d?.setBiomePreview(res.preview, this.currentLat, treeLineM);
       this.editor2d?.setState(this.waterEdits, this.selectedEditIds, this.selectedAutoRiverIds);
       this.editor2d?.setComputedWater(res.preview.rivers, res.preview.lakes ?? [], this.editMetas);
       this.setTool('select');
@@ -1267,10 +1294,12 @@ export class MapGeneratorScreen {
 
   show(): void {
     this.el.classList.remove('hidden');
+    const treeLineM = estimateTreeLineM(this.currentLat);
     if (!this.preview) {
       this.preview = new Preview3D(this.previewHost);
-      if (this.lastPreview) this.preview.applyPreviewData(this.lastPreview);
+      if (this.lastPreview) this.preview.applyPreviewData(this.lastPreview, this.currentLat, treeLineM);
       else if (this.areaReady) this.requestLivePreview();
+      this.preview.setViewMode(this.viewMode, this.currentLat, treeLineM);
     }
     if (!this.editor2d) {
       this.editor2d = new MapEditor2D(this.editor2dHost, {
@@ -1283,10 +1312,12 @@ export class MapGeneratorScreen {
         },
       });
       this.editor2d.setTool(this.activeTool);
+      this.editor2d.setViewMode(this.viewMode);
       if (this.coarseRelief) this.editor2d.setRelief(this.coarseRelief, this.mapSizeKm * 1000);
       this.editor2d.setState(this.waterEdits, this.selectedEditIds, this.selectedAutoRiverIds);
       this.preview?.setSelectedWater(this.selectedEditIds, this.selectedAutoRiverIds);
       if (this.lastPreview) {
+        this.editor2d.setBiomePreview(this.lastPreview, this.currentLat, treeLineM);
         this.editor2d.setComputedWater(this.lastPreview.rivers, this.lastPreview.lakes ?? [], this.editMetas);
       }
     }

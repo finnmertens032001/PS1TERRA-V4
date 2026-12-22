@@ -147,19 +147,63 @@ function buildForestFloorTexture(size = 128): THREE.CanvasTexture {
       const idx = (y * size + x) * 4;
       const humus = tileableNoise2D((x / size) * 6, (y / size) * 6, 6, 6, 7507);
       const moss = tileableNoise2D((x / size) * 10, (y / size) * 10, 10, 10, 7517);
+      const litter = tileableNoise2D((x / size) * 8, (y / size) * 8, 8, 8, 7529);
       const needle = hash2D(x, y, 7523);
-      const isMoss = moss > 0.58;
-      const r = isMoss ? 34 + humus * 18 + needle * 10 : 44 + humus * 20 + needle * 12;
-      const g = isMoss ? 52 + moss * 24 + needle * 8 : 38 + humus * 16 + needle * 8;
-      const b = isMoss ? 24 + humus * 8 : 22 + humus * 10 + needle * 6;
+      const isMoss = moss > 0.60;
+      const isLeafPatch = !isMoss && litter > 0.44;
+      const r = isMoss
+        ? 34 + humus * 18 + needle * 10
+        : isLeafPatch
+          ? 74 + litter * 28 + needle * 14
+          : 44 + humus * 20 + needle * 12;
+      const g = isMoss
+        ? 52 + moss * 24 + needle * 8
+        : isLeafPatch
+          ? 48 + litter * 18 + needle * 10
+          : 38 + humus * 16 + needle * 8;
+      const b = isMoss
+        ? 24 + humus * 8
+        : isLeafPatch
+          ? 24 + humus * 10 + needle * 6
+          : 22 + humus * 10 + needle * 6;
       d[idx] = Math.round(r);
       d[idx + 1] = Math.round(g);
       d[idx + 2] = Math.round(b);
       d[idx + 3] = 255;
     }
   }
-  applyGrime(d, size, size, 7537, 0.35);
   ctx.putImageData(img, 0, 0);
+
+  // Stamp scattered packed fallen leaves & pine needles wrapped seamlessly
+  for (let i = 0; i < 240; i++) {
+    const lx = hash2D(i, 1, 7541) * size;
+    const ly = hash2D(i, 2, 7547) * size;
+    const ang = hash2D(i, 3, 7559) * Math.PI * 2;
+    const tone = hash2D(i, 4, 7561);
+    ctx.fillStyle = tone > 0.72
+      ? 'rgb(106,68,34)'
+      : tone > 0.42
+        ? 'rgb(84,54,28)'
+        : tone > 0.18
+          ? 'rgb(64,44,24)'
+          : 'rgb(52,58,28)';
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oy = -1; oy <= 1; oy++) {
+        const px = lx + ox * size;
+        const py = ly + oy * size;
+        if (px < -4 || px > size + 4 || py < -4 || py > size + 4) continue;
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.rotate(ang);
+        ctx.fillRect(-2, -1, 4, 2);
+        ctx.restore();
+      }
+    }
+  }
+
+  const out = ctx.getImageData(0, 0, size, size);
+  applyGrime(out.data, size, size, 7537, 0.32);
+  ctx.putImageData(out, 0, 0);
   return finalizePixelTexture(canvas, ctx, EARTHY_TERRAIN_PALETTE, 0.4, 28, true);
 }
 

@@ -501,4 +501,81 @@ describe('water grounding & validator', () => {
     // Zero validator violations at LOD 0, 1, and 2
     assertZeroViolationsAtAllLods(res, gridSize, sizeM);
   });
+
+  it('never creates single-vertex shoreline spires when banks dip right around WATER_EDGE_TUCK_M', () => {
+    const { sizeM, spacingM, gridSize, total } = makeWorld(512, 4);
+    const orig = new Float32Array(total);
+    const biome = new Uint8Array(total).fill(BIOME_GRASS);
+    for (let z = 0; z < gridSize; z++) {
+      const wz = -sizeM * 0.5 + z * spacingM;
+      for (let x = 0; x < gridSize; x++) {
+        const wx = -sizeM * 0.5 + x * spacingM;
+        // Sloping bank with localized dips along the river margin (classic edge-tuck trigger)
+        const base = 620 - wz * 0.025 + Math.max(0, Math.abs(wx) - 18) * 0.08;
+        const dip = Math.abs(Math.abs(wx) - 12.2) < 4.5 ? -1.4 : 0;
+        orig[z * gridSize + x] = base + dip;
+      }
+    }
+    const river: MapRiverPath = {
+      id: 77,
+      riverClass: 'river',
+      points: [
+        { x: 0, z: -200, y: 625.0, widthM: 20, depthM: 2.8, speed: 1.4, slope: 0.025 },
+        { x: 0, z: -80, y: 622.0, widthM: 20, depthM: 2.8, speed: 1.4, slope: 0.025 },
+        { x: 0, z: 0, y: 620.0, widthM: 20, depthM: 2.8, speed: 1.4, slope: 0.025 },
+        { x: 0, z: 80, y: 618.0, widthM: 20, depthM: 2.8, speed: 1.4, slope: 0.025 },
+        { x: 0, z: 200, y: 615.0, widthM: 20, depthM: 2.8, speed: 1.4, slope: 0.025 },
+      ],
+    };
+    const pond: UserPondEdit = {
+      id: 'pond-spike-check',
+      type: 'pond',
+      mode: 'circle',
+      center: { x: 48, z: 20 },
+      radiusM: 32,
+      outline: [],
+      depthM: 4.5,
+    };
+
+    const res = buildRiversAndCarve(
+      null,
+      orig,
+      biome,
+      gridSize,
+      sizeM,
+      spacingM,
+      605,
+      650,
+      { ...DEFAULT_MAP_SLIDERS, erosionStrength: 0.5 },
+      [river],
+      undefined,
+      [pond],
+    );
+
+    // Check every interior dry cell: prominence above its dry 4-neighbors must remain gentle
+    // (never a +8..15 m 1-cell needle jutting above flat/sloping bank neighbors).
+    let maxSpikeProminence = 0;
+    for (let z = 2; z < gridSize - 2; z++) {
+      const row = z * gridSize;
+      for (let x = 2; x < gridSize - 2; x++) {
+        const i = row + x;
+        if (!Number.isNaN(res.waterSurface[i])) continue;
+        const h = res.heights[i];
+        let sum = 0;
+        let cnt = 0;
+        for (const ni of [i - 1, i + 1, i - gridSize, i + gridSize]) {
+          if (Number.isNaN(res.waterSurface[ni])) {
+            sum += res.heights[ni];
+            cnt++;
+          }
+        }
+        if (cnt >= 2) {
+          const prom = h - sum / cnt;
+          if (prom > maxSpikeProminence) maxSpikeProminence = prom;
+        }
+      }
+    }
+    expect(maxSpikeProminence).toBeLessThan(1.2);
+    assertZeroViolationsAtAllLods(res, gridSize, sizeM);
+  });
 });

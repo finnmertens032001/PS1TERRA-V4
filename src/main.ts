@@ -22,6 +22,7 @@ import { HeightfieldWorld } from './terrain/heightfieldWorld';
 import type { GeneratedMapData } from './terrain/mapTypes';
 import { loadOptions, saveOptions, type GameOptions } from './storage/optionsStore';
 import { LightPool } from './world/lightPool';
+import { estimateTreeLineM } from './world/biomeEcology';
 import { createTestScene } from './world/testScene';
 import { UnderwaterFx } from './world/underwaterFx';
 import { WorldManager } from './world/worldManager';
@@ -98,13 +99,14 @@ const heightfieldWorld = new HeightfieldWorld(
   tex.cliff,
   tex.water,
   sharedUniforms,
+  tex.foliage,
 );
 heightfieldWorld.setVisible(false);
 
 const world = new WorldManager(scene, chunkManager, sampler, tex, CONFIG);
 sharedUniforms.uCloudShadowTex.value = world.sky.getCloudShadowTex();
 sharedUniforms.uCloudShadowScale.value = world.sky.getCloudShadowScale();
-sharedUniforms.uTreeLineM.value = CONFIG.TREE_LINE_M;
+sharedUniforms.uTreeLineM.value = estimateTreeLineM(CONFIG.DEFAULT_LAT);
 sharedUniforms.uForestMidRadiusM.value = CONFIG.FOREST_MID_RADIUS_M;
 world.sky.setCloudDetailLevel(CONFIG.CLOUD_DETAIL_LEVEL);
 
@@ -384,10 +386,11 @@ function startGeneratedMap(data: GeneratedMapData): void {
   world.vegetation.setWaterExclusion((wx, wz) => heightfieldWorld.getWaterSignedDistance(wx, wz), 5);
   world.vegetation.setChunkField('hf', -data.halfM, -data.halfM, data.sizeM, forestField);
 
-  const groundY = sampler.heightAt(0, 0) ?? data.minElev;
-  player.x = 0;
-  player.z = 0;
-  player.y = groundY + CONFIG.PLAYER_EYE_HEIGHT_M + 0.5;
+  const spawn = heightfieldWorld.getSafeSpawnPoint();
+  const groundY = sampler.heightAt(spawn.x, spawn.z) ?? spawn.y ?? data.minElev;
+  player.x = spawn.x;
+  player.z = spawn.z;
+  player.y = groundY + CONFIG.PLAYER_EYE_HEIGHT_M + 0.35;
   player.vy = 0;
   player.grounded = false;
   player.waitingForTerrain = false;
@@ -439,7 +442,7 @@ function setMode(next: 'terrain' | 'diorama'): void {
   testScene.setVisible(!isTerrain);
   hud.setModeLabel(isTerrain);
   if (isTerrain) {
-    const sp = playingGenerated ? { x: 0, z: 0 } : latLonToWorld(origin.lat, origin.lon, origin);
+    const sp = playingGenerated ? heightfieldWorld.getSafeSpawnPoint() : latLonToWorld(origin.lat, origin.lon, origin);
     player.x = sp.x;
     player.z = sp.z;
     player.waitingForTerrain = sampler.heightAt(sp.x, sp.z) === null;
@@ -677,7 +680,10 @@ function tick(): void {
   }
 
   sharedUniforms.uCameraPos.value.copy(_playerVec);
-  sharedUniforms.uTreeLineM.value = CONFIG.TREE_LINE_M;
+  const activeLat = playingGenerated
+    ? (heightfieldWorld.loadedMap?.params.lat ?? origin.lat)
+    : origin.lat;
+  sharedUniforms.uTreeLineM.value = estimateTreeLineM(activeLat);
   sharedUniforms.uBaseElevation.value = playingGenerated
     ? (heightfieldWorld.loadedMap?.minElev ?? 0)
     : chunkManager.getBaseElevation();

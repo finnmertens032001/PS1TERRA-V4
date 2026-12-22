@@ -86,23 +86,27 @@ function classifyLandPixel(r: number, g: number, b: number, slopeDeg: number): B
 
   // Clouds (bright & desaturated) -> UNKNOWN
   if (lum > 185 && sat < 0.24) return BIOME_UNKNOWN;
+  // Dark shadowed evergreen vegetation (e.g. mountain pines) should stay forest before shadow reject
+  const exg = 2 * g - r - b;
+  if (lum >= 16 && lum < 92 && g >= r * 0.94 && g >= b * 1.01 && exg > 2.5) {
+    return slopeDeg > 31 ? BIOME_ROCK : BIOME_FOREST;
+  }
   // Deep shadows -> UNKNOWN
   if (lum < 34 && sat < 0.45) return BIOME_UNKNOWN;
   // Do NOT extract water from imagery — water comes strictly from heightmap hydrology
   if (b > g + 8 && b > r + 16 && lum < 138) return BIOME_UNKNOWN;
 
   // Steep slopes -> rock
-  if (slopeDeg > 33) return BIOME_ROCK;
+  if (slopeDeg > 30) return BIOME_ROCK;
 
   // Neutral gray rock only on sloped/rugged ground (flat gray is likely road/roof)
   if (sat < 0.14 && lum >= 65 && lum <= 180) {
     return slopeDeg > 16 ? BIOME_ROCK : BIOME_UNKNOWN;
   }
 
-  // Green vegetation
-  const exg = 2 * g - r - b;
-  if (g >= r * 0.94 && g >= b * 1.03 && exg > 4) {
-    return lum < 92 ? BIOME_FOREST : BIOME_GRASS;
+  // Green vegetation (sunlit meadow/forest)
+  if (g >= r * 0.93 && g >= b * 1.02 && exg > 3) {
+    return lum < 94 ? BIOME_FOREST : BIOME_GRASS;
   }
 
   // Warm bright tan -> sand
@@ -215,7 +219,7 @@ function fillUnknownBiomeAndTint(
       const dhdz = (heights[zs * size + x] - heights[zn * size + x]) / Math.max(1, (zs - zn) * spacingM);
       const slopeDeg = (Math.atan(Math.hypot(dhdx, dhdz)) * 180) / Math.PI;
       const altNorm = (heights[idx] - minElev) / span;
-      if (slopeDeg > 28 || altNorm > 0.85) {
+      if (slopeDeg > 26 || (altNorm > 0.92 && slopeDeg > 16)) {
         biome[idx] = BIOME_ROCK;
         tintRgb[idx * 3] = 128; tintRgb[idx * 3 + 1] = 124; tintRgb[idx * 3 + 2] = 118;
       } else if (altNorm < 0.04) {

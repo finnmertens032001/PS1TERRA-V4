@@ -34,6 +34,7 @@ import { stylizeSatelliteBuffer, type SatNeighbors } from '../data/satStyle';
 import type { DemTile, ImageDecoder, OsmChunkData, RgbaImage } from '../data/types';
 import { EARTHY_TERRAIN_PALETTE } from '../style/palettes';
 import type { PsxSharedUniforms } from '../style/psxShaderChunks';
+import { estimateTreeLineM } from '../world/biomeEcology';
 import { computeForestField, FOREST_FIELD_SIZE, type ForestField, type ForestFieldOptions } from '../world/forestField';
 import type { HeightSampler } from './heightSampler';
 import type { LodLevel, PlannedChunk } from './lod';
@@ -411,7 +412,7 @@ export class ChunkManager {
       tile,
       osm,
       dem,
-      treeLineM: this.cfg.TREE_LINE_M,
+      treeLineM: this.getTreeLineM(),
       cloudStrength: this.cfg.NATURALIZE_CLOUD_STRENGTH,
       urbanStrength: this.cfg.NATURALIZE_URBAN_STRENGTH,
       farmlandEnabled: this.cfg.ENABLE_NATURALIZE_FARMLAND,
@@ -534,7 +535,7 @@ export class ChunkManager {
       tile,
       satActive: activeImage,
       dem,
-      treeLineM: this.cfg.TREE_LINE_M,
+      treeLineM: this.getTreeLineM(),
       mask: this.cfg.ENABLE_NATURALIZE ? mask : null,
       osm,
       excludeRoads: this.cfg.ENABLE_OSM_ROADS_3D,
@@ -633,8 +634,12 @@ export class ChunkManager {
     return this.cfg.ENABLE_NATURALIZE ? c.satClean : this.getSourceImage(c);
   }
 
+  private getTreeLineM(): number {
+    return estimateTreeLineM(this.origin?.lat ?? this.cfg.DEFAULT_LAT);
+  }
+
   private naturalizeSig(src: RgbaImage, osm?: OsmChunkData): string {
-    return `img:${getImgId(src)}:${src.width}x${src.height}|${osmNaturalizeSig(osm)}|c:${this.cfg.NATURALIZE_CLOUD_STRENGTH.toFixed(2)}|u:${this.cfg.NATURALIZE_URBAN_STRENGTH.toFixed(2)}|fe:${this.cfg.ENABLE_NATURALIZE_FARMLAND ? 1 : 0}|fs:${this.cfg.NATURALIZE_FARMLAND_STRENGTH.toFixed(2)}|t:${this.cfg.TREE_LINE_M}`;
+    return `img:${getImgId(src)}:${src.width}x${src.height}|${osmNaturalizeSig(osm)}|c:${this.cfg.NATURALIZE_CLOUD_STRENGTH.toFixed(2)}|u:${this.cfg.NATURALIZE_URBAN_STRENGTH.toFixed(2)}|fe:${this.cfg.ENABLE_NATURALIZE_FARMLAND ? 1 : 0}|fs:${this.cfg.NATURALIZE_FARMLAND_STRENGTH.toFixed(2)}|t:${this.getTreeLineM()}`;
   }
 
   private forestFieldSig(
@@ -644,7 +649,7 @@ export class ChunkManager {
     osm?: OsmChunkData,
   ): string {
     const activeMask = this.cfg.ENABLE_NATURALIZE ? mask : null;
-    return `i:${getImgId(activeImage)}|d:${getDemId(dem)}|m:${getMaskId(activeMask)}|t:${this.cfg.TREE_LINE_M}|er:${this.cfg.ENABLE_OSM_ROADS_3D ? 1 : 0}|eb:${this.cfg.ENABLE_OSM_BUILDINGS_3D ? 1 : 0}|df:${this.cfg.ENABLE_DENSE_FOREST ? 1 : 0}|${osmForestSig(osm, this.cfg.ENABLE_OSM_ROADS_3D, this.cfg.ENABLE_OSM_BUILDINGS_3D)}`;
+    return `i:${getImgId(activeImage)}|d:${getDemId(dem)}|m:${getMaskId(activeMask)}|t:${this.getTreeLineM()}|er:${this.cfg.ENABLE_OSM_ROADS_3D ? 1 : 0}|eb:${this.cfg.ENABLE_OSM_BUILDINGS_3D ? 1 : 0}|df:${this.cfg.ENABLE_DENSE_FOREST ? 1 : 0}|${osmForestSig(osm, this.cfg.ENABLE_OSM_ROADS_3D, this.cfg.ENABLE_OSM_BUILDINGS_3D)}`;
   }
 
   private getSatNeighbors(tile: TileCoord): SatNeighbors {

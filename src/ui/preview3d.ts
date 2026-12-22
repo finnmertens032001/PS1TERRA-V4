@@ -19,6 +19,11 @@ import {
   type BiomeCode,
   type MapPreviewData,
 } from '../terrain/mapTypes';
+import {
+  computeMapEcology,
+  getBiomeViewColor,
+  type ForestTypeCode,
+} from '../world/biomeEcology';
 
 export class Preview3D {
   private readonly container: HTMLElement;
@@ -38,6 +43,9 @@ export class Preview3D {
   private riverMat: THREE.MeshLambertMaterial;
   private seaMat: THREE.MeshBasicMaterial;
   private lastPreviewData: MapPreviewData | null = null;
+  private viewMode: 'relief' | 'biome' = 'relief';
+  private biomeLat = 45;
+  private biomeTreeLineM = 1800;
   private selEditIds = new Set<string>();
   private selAutoRiverIds = new Set<number>();
   private currentSizeM = 0;
@@ -219,8 +227,19 @@ export class Preview3D {
     this.resetCamera();
   }
 
+  setViewMode(mode: 'relief' | 'biome', lat?: number, treeLineM?: number): void {
+    if (lat !== undefined) this.biomeLat = lat;
+    if (treeLineM !== undefined) this.biomeTreeLineM = treeLineM;
+    this.viewMode = mode;
+    if (this.lastPreviewData) {
+      this.applyPreviewData(this.lastPreviewData, this.biomeLat, this.biomeTreeLineM);
+    }
+  }
+
   /** Fast update from worker-computed MapPreviewData (terrain + banks + exact rivers). */
-  applyPreviewData(preview: MapPreviewData): void {
+  applyPreviewData(preview: MapPreviewData, lat?: number, treeLineM?: number): void {
+    if (lat !== undefined) this.biomeLat = lat;
+    if (treeLineM !== undefined) this.biomeTreeLineM = treeLineM;
     this.ensureTerrainMesh(preview.sizeM, preview.gridSize);
     if (!this.terrainMesh) return;
 
@@ -233,30 +252,69 @@ export class Preview3D {
     const total = preview.gridSize * preview.gridSize;
     const waterCol = BIOME_FLAT_COLORS[BIOME_WATER];
 
+    const eco = this.viewMode === 'biome'
+      ? computeMapEcology({
+          heights: preview.heights,
+          gridSize: preview.gridSize,
+          sizeM: preview.sizeM,
+          biomeMask: preview.biomeMask,
+          bankMask: preview.bankMask,
+          bankWeight: new Uint8Array(preview.bankWeight.length).map((_, i) => Math.round(clamp(preview.bankWeight[i], 0, 1) * 255)),
+          activeWaterSurface: preview.waterSurface,
+          lat: this.biomeLat,
+          treeLineM: this.biomeTreeLineM,
+          outSize: Math.min(128, preview.gridSize),
+        })
+      : null;
+
+    const gSize = preview.gridSize;
     for (let i = 0; i < total; i++) {
       const h = preview.heights[i];
       const wSurf = preview.waterSurface[i];
       posArr[i * 3 + 1] = h;
 
-      const base = BIOME_FLAT_COLORS[(preview.biomeMask[i] as BiomeCode) ?? 0] ?? BIOME_FLAT_COLORS[0];
-      let r = base[0];
-      let g = base[1];
-      let b = base[2];
+      let r: number;
+      let g: number;
+      let b: number;
 
-      // Smooth bank/beach colour blend (gravel, sand, mud, rock, reeds)
-      const bw = preview.bankWeight[i];
-      const bk = preview.bankMask[i] as BankCode;
-      if (bw > 0.02 && bk !== 0) {
-        const bc = BANK_FLAT_COLORS[bk];
-        r = r + (bc[0] - r) * bw;
-        g = g + (bc[1] - g) * bw;
-        b = b + (bc[2] - b) * bw;
-      }
+      if (eco) {
+        const ix = i % gSize;
+        const iz = (i / gSize) | 0;
+        const ex = Math.min(eco.size - 1, Math.round((ix / Math.max(1, gSize - 1)) * (eco.size - 1)));
+        const ez = Math.min(eco.size - 1, Math.round((iz / Math.max(1, gSize - 1)) * (eco.size - 1)));
+        const ei = ez * eco.size + ex;
+        const rgb = getBiomeViewColor(
+          preview.biomeMask[i] as BiomeCode,
+          preview.bankMask[i] as BankCode,
+          preview.bankWeight[i],
+          eco.forestTypes[ei] as ForestTypeCode,
+          eco.edgeFactor[ei] / 255,
+          !Number.isNaN(wSurf),
+        );
+        r = rgb[0];
+        g = rgb[1];
+        b = rgb[2];
+      } else {
+        const base = BIOME_FLAT_COLORS[(preview.biomeMask[i] as BiomeCode) ?? 0] ?? BIOME_FLAT_COLORS[0];
+        r = base[0];
+        g = base[1];
+        b = base[2];
 
-      if (!Number.isNaN(wSurf)) {
-        r = r * 0.25 + waterCol[0] * 0.75;
-        g = g * 0.25 + waterCol[1] * 0.75;
-        b = b * 0.25 + waterCol[2] * 0.75;
+        // Smooth bank/beach colour blend (gravel, sand, mud, rock, reeds)
+        const bw = preview.bankWeight[i];
+        const bk = preview.bankMask[i] as BankCode;
+        if (bw > 0.02 && bk !== 0) {
+          const bc = BANK_FLAT_COLORS[bk];
+          r = r + (bc[0] - r) * bw;
+          g = g + (bc[1] - g) * bw;
+          b = b + (bc[2] - b) * bw;
+        }
+
+        if (!Number.isNaN(wSurf)) {
+          r = r * 0.25 + waterCol[0] * 0.75;
+          g = g * 0.25 + waterCol[1] * 0.75;
+          b = b * 0.25 + waterCol[2] * 0.75;
+        }
       }
 
       colArr[i * 3] = r / 255;

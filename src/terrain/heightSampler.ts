@@ -17,22 +17,37 @@ export interface TerrainGridSource {
 
 export class HeightSampler {
   private readonly grids = new Map<string, TerrainGridSource>();
+  private lastGrid: TerrainGridSource | null = null;
 
   register(grid: TerrainGridSource): void {
     this.grids.set(grid.key, grid);
   }
 
   unregister(key: string): void {
+    const removed = this.grids.get(key);
+    if (removed && removed === this.lastGrid) this.lastGrid = null;
     this.grids.delete(key);
   }
 
   clear(): void {
     this.grids.clear();
+    this.lastGrid = null;
   }
 
   private findGrid(x: number, z: number): TerrainGridSource | null {
+    const cached = this.lastGrid;
+    if (
+      cached &&
+      x >= cached.minX &&
+      x <= cached.minX + cached.sizeM &&
+      z >= cached.minZ &&
+      z <= cached.minZ + cached.sizeM
+    ) {
+      return cached;
+    }
     for (const g of this.grids.values()) {
       if (x >= g.minX && x <= g.minX + g.sizeM && z >= g.minZ && z <= g.minZ + g.sizeM) {
+        this.lastGrid = g;
         return g;
       }
     }

@@ -18,11 +18,14 @@ import type { BlobCaster } from './blobShadows';
 import {
   generateCellInstances,
   sampleForestFieldUV,
+  SPECIES_AUTUMN_BROADLEAF,
   SPECIES_BIRCH,
   SPECIES_BROADLEAF,
   SPECIES_CONIFER,
+  SPECIES_DEAD_TREE,
   SPECIES_DWARF_PINE,
-  SPECIES_NONE,
+  SPECIES_PINE,
+  SPECIES_WILLOW,
   type ForestField,
   type ForestSample,
 } from './forestField';
@@ -42,6 +45,44 @@ export interface VegetationCounts {
 
 const NEAR_CELL_M = 64;
 const MID_CELL_M = 128;
+const _slopeNorm = { x: 0, y: 1, z: 0 };
+
+/**
+ * Returns false if terrain at (wx, wz) is too steep for trees/shrubs or sits right on a sheer cliff lip.
+ * Matches biomeTerrainShader cliff onset (slope = 1 - ny >= 0.18 => ny <= 0.82) with a clean margin.
+ */
+export function shouldPlaceOnTerrainSlope(
+  sampler: HeightSampler,
+  wx: number,
+  wz: number,
+  centerH: number,
+  isUndergrowth: boolean,
+  groundKind?: string,
+): boolean {
+  if (!sampler.normalAt(wx, wz, _slopeNorm)) return true;
+
+  if (isUndergrowth) {
+    const minNy = groundKind === 'fallenLog' ? 0.89 : 0.845;
+    return _slopeNorm.y >= minNy;
+  }
+
+  // Full trees & mid clumps must stay off cracked cliff rock faces (<= ~31.2 deg)
+  if (_slopeNorm.y < 0.855) return false;
+
+  // Immediate root-zone cliff-lip guard (~32.6 deg max drop over 2.0 m)
+  const lipR = 2.0;
+  const maxDropM = 1.28;
+  const hW = sampler.heightAt(wx - lipR, wz);
+  if (hW !== null && Math.abs(centerH - hW) > maxDropM) return false;
+  const hE = sampler.heightAt(wx + lipR, wz);
+  if (hE !== null && Math.abs(centerH - hE) > maxDropM) return false;
+  const hN = sampler.heightAt(wx, wz - lipR);
+  if (hN !== null && Math.abs(centerH - hN) > maxDropM) return false;
+  const hS = sampler.heightAt(wx, wz + lipR);
+  if (hS !== null && Math.abs(centerH - hS) > maxDropM) return false;
+
+  return true;
+}
 
 interface FieldBounds {
   minX: number;
@@ -70,9 +111,17 @@ interface CachedCell {
   broads: Float32Array;
   birches: Float32Array;
   dwarves: Float32Array;
+  pines: Float32Array;
+  willows: Float32Array;
+  autumns: Float32Array;
+  deadTrees: Float32Array;
   trunks: Float32Array;
+  fallenLogs: Float32Array;
   bushes: Float32Array;
   ferns: Float32Array;
+  grass: Float32Array;
+  tallGrass: Float32Array;
+  mushrooms: Float32Array;
   coniferClumps: Float32Array;
   broadClumps: Float32Array;
   mixedClumps: Float32Array;
@@ -300,9 +349,16 @@ export class VegetationSystem {
   private readonly broadMat: THREE.MeshLambertMaterial;
   private readonly birchMat: THREE.MeshLambertMaterial;
   private readonly dwarfMat: THREE.MeshLambertMaterial;
+  private readonly pineMat: THREE.MeshLambertMaterial;
+  private readonly willowMat: THREE.MeshLambertMaterial;
+  private readonly autumnMat: THREE.MeshLambertMaterial;
+  private readonly deadTreeMat: THREE.MeshLambertMaterial;
   private readonly trunkMat: THREE.MeshLambertMaterial;
   private readonly bushMat: THREE.MeshLambertMaterial;
   private readonly fernMat: THREE.MeshLambertMaterial;
+  private readonly grassMat: THREE.MeshLambertMaterial;
+  private readonly tallGrassMat: THREE.MeshLambertMaterial;
+  private readonly mushroomMat: THREE.MeshLambertMaterial;
   private readonly coniferClumpMat: THREE.MeshLambertMaterial;
   private readonly broadClumpMat: THREE.MeshLambertMaterial;
   private readonly mixedClumpMat: THREE.MeshLambertMaterial;
@@ -316,9 +372,17 @@ export class VegetationSystem {
   private nearBroads!: PooledBucket;
   private nearBirches!: PooledBucket;
   private nearDwarves!: PooledBucket;
+  private nearPines!: PooledBucket;
+  private nearWillows!: PooledBucket;
+  private nearAutumns!: PooledBucket;
+  private nearDeadTrees!: PooledBucket;
   private nearTrunks!: PooledBucket;
+  private nearFallenLogs!: PooledBucket;
   private nearBushes!: PooledBucket;
   private nearFerns!: PooledBucket;
+  private nearGrass!: PooledBucket;
+  private nearTallGrass!: PooledBucket;
+  private nearMushrooms!: PooledBucket;
   private midConiferClumps!: PooledBucket;
   private midBroadClumps!: PooledBucket;
   private midMixedClumps!: PooledBucket;
@@ -355,9 +419,16 @@ export class VegetationSystem {
     this.broadMat = makeFoliageBandMaterial(foliage.broadleaf, this.uniforms, 0.036, 'near');
     this.birchMat = makeFoliageBandMaterial(foliage.birch, this.uniforms, 0.04, 'near');
     this.dwarfMat = makeFoliageBandMaterial(foliage.dwarfPine, this.uniforms, 0.025, 'near');
+    this.pineMat = makeFoliageBandMaterial(foliage.pine, this.uniforms, 0.028, 'near');
+    this.willowMat = makeFoliageBandMaterial(foliage.willow, this.uniforms, 0.055, 'near');
+    this.autumnMat = makeFoliageBandMaterial(foliage.autumnBroadleaf, this.uniforms, 0.036, 'near');
+    this.deadTreeMat = makeFoliageBandMaterial(foliage.deadTree, this.uniforms, 0.008, 'near');
     this.trunkMat = makeFoliageBandMaterial(bark, this.uniforms, 0.0, 'trunk');
     this.bushMat = makeFoliageBandMaterial(foliage.bush, this.uniforms, 0.04, 'shrub');
     this.fernMat = makeFoliageBandMaterial(foliage.fern, this.uniforms, 0.045, 'shrub');
+    this.grassMat = makeFoliageBandMaterial(foliage.grassTuft, this.uniforms, 0.06, 'shrub');
+    this.tallGrassMat = makeFoliageBandMaterial(foliage.tallGrass, this.uniforms, 0.07, 'shrub');
+    this.mushroomMat = makeFoliageBandMaterial(foliage.mushroom, this.uniforms, 0.0, 'shrub');
 
     this.coniferClumpMat = makeFoliageBandMaterial(foliage.coniferClump, this.uniforms, 0.015, 'mid');
     this.broadClumpMat = makeFoliageBandMaterial(foliage.broadleafClump, this.uniforms, 0.015, 'mid');
@@ -403,9 +474,17 @@ export class VegetationSystem {
     this.disposeBucket(this.nearBroads);
     this.disposeBucket(this.nearBirches);
     this.disposeBucket(this.nearDwarves);
+    this.disposeBucket(this.nearPines);
+    this.disposeBucket(this.nearWillows);
+    this.disposeBucket(this.nearAutumns);
+    this.disposeBucket(this.nearDeadTrees);
     this.disposeBucket(this.nearTrunks);
+    this.disposeBucket(this.nearFallenLogs);
     this.disposeBucket(this.nearBushes);
     this.disposeBucket(this.nearFerns);
+    this.disposeBucket(this.nearGrass);
+    this.disposeBucket(this.nearTallGrass);
+    this.disposeBucket(this.nearMushrooms);
     this.disposeBucket(this.midConiferClumps);
     this.disposeBucket(this.midBroadClumps);
     this.disposeBucket(this.midMixedClumps);
@@ -417,9 +496,17 @@ export class VegetationSystem {
     this.nearBroads = this.makeBucket(this.cardGeo, this.broadMat, nearCap, this.broadDepth, true);
     this.nearBirches = this.makeBucket(this.cardGeo, this.birchMat, Math.ceil(nearCap * 0.65), this.birchDepth, true);
     this.nearDwarves = this.makeBucket(this.cardGeo, this.dwarfMat, Math.ceil(nearCap * 0.55), this.dwarfDepth, true);
+    this.nearPines = this.makeBucket(this.cardGeo, this.pineMat, Math.ceil(nearCap * 0.45), this.coniferDepth, true);
+    this.nearWillows = this.makeBucket(this.cardGeo, this.willowMat, Math.ceil(nearCap * 0.25), this.broadDepth, true);
+    this.nearAutumns = this.makeBucket(this.cardGeo, this.autumnMat, Math.ceil(nearCap * 0.45), this.broadDepth, true);
+    this.nearDeadTrees = this.makeBucket(this.cardGeo, this.deadTreeMat, Math.ceil(nearCap * 0.22));
     this.nearTrunks = this.makeBucket(this.trunkGeo, this.trunkMat, nearCap, undefined, true);
+    this.nearFallenLogs = this.makeBucket(this.trunkGeo, this.trunkMat, Math.ceil(nearCap * 0.2));
     this.nearBushes = this.makeBucket(this.cardGeo, this.bushMat, Math.ceil(nearCap * 0.65));
-    this.nearFerns = this.makeBucket(this.cardGeo, this.fernMat, Math.ceil(nearCap * 0.65));
+    this.nearFerns = this.makeBucket(this.cardGeo, this.fernMat, Math.ceil(nearCap * 0.75));
+    this.nearGrass = this.makeBucket(this.cardGeo, this.grassMat, Math.ceil(nearCap * 0.85));
+    this.nearTallGrass = this.makeBucket(this.cardGeo, this.tallGrassMat, Math.ceil(nearCap * 0.85));
+    this.nearMushrooms = this.makeBucket(this.cardGeo, this.mushroomMat, Math.ceil(nearCap * 0.45));
 
     this.midConiferClumps = this.makeBucket(this.cardGeo, this.coniferClumpMat, midCap);
     this.midBroadClumps = this.makeBucket(this.cardGeo, this.broadClumpMat, midCap);
@@ -458,6 +545,9 @@ export class VegetationSystem {
     this.nearBroads.mesh.castShadow = cast;
     this.nearBirches.mesh.castShadow = cast;
     this.nearDwarves.mesh.castShadow = cast;
+    this.nearPines.mesh.castShadow = cast;
+    this.nearWillows.mesh.castShadow = cast;
+    this.nearAutumns.mesh.castShadow = cast;
     this.nearTrunks.mesh.castShadow = cast;
   }
 
@@ -573,9 +663,17 @@ export class VegetationSystem {
     const broads: number[] = [];
     const birches: number[] = [];
     const dwarves: number[] = [];
+    const pines: number[] = [];
+    const willows: number[] = [];
+    const autumns: number[] = [];
+    const deadTrees: number[] = [];
     const trunks: number[] = [];
+    const fallenLogs: number[] = [];
     const bushes: number[] = [];
     const ferns: number[] = [];
+    const grass: number[] = [];
+    const tallGrass: number[] = [];
+    const mushrooms: number[] = [];
     const coniferClumps: number[] = [];
     const broadClumps: number[] = [];
     const mixedClumps: number[] = [];
@@ -590,18 +688,23 @@ export class VegetationSystem {
 
     for (let i = 0; i < instances.length; i++) {
       const inst = instances[i];
-      // Strictly block trees (including wide hanging canopies), bushes, grass & clumps on water and beaches
+      // Block normal trees/clumps/flora on water & beaches; allow riparian willows slightly closer
       if (this.waterSdfFn) {
         const sdfDist = this.waterSdfFn(inst.wx, inst.wz);
         const clearance = inst.isUndergrowth
-          ? Math.max(this.waterMarginM, 4.5)
-          : band === 'mid'
-            ? Math.max(this.waterMarginM, inst.widthM * 0.52 + 4.0)
-            : Math.max(this.waterMarginM, inst.widthM * 0.58 + 3.5);
+          ? Math.max(this.waterMarginM, 3.8)
+          : inst.species === SPECIES_WILLOW
+            ? Math.max(4.5, this.waterMarginM * 0.65)
+            : band === 'mid'
+              ? Math.max(this.waterMarginM, inst.widthM * 0.52 + 4.0)
+              : Math.max(this.waterMarginM, inst.widthM * 0.58 + 3.5);
         if (sdfDist < clearance) continue;
       }
       const h = this.sampler.heightAt(inst.wx, inst.wz);
       if (h === null) continue;
+      if (!shouldPlaceOnTerrainSlope(this.sampler, inst.wx, inst.wz, h, inst.isUndergrowth, inst.groundKind)) {
+        continue;
+      }
       if (h < minY) minY = h;
       if (h + inst.heightM > maxY) maxY = h + inst.heightM;
 
@@ -612,9 +715,9 @@ export class VegetationSystem {
         _scale.set(inst.widthM, inst.heightM, inst.widthM);
         _m4.compose(_pos, _quat, _scale);
         const target =
-          inst.species === SPECIES_CONIFER || inst.species === SPECIES_DWARF_PINE
+          inst.species === SPECIES_CONIFER || inst.species === SPECIES_DWARF_PINE || inst.species === SPECIES_PINE
             ? coniferClumps
-            : inst.species === SPECIES_BROADLEAF
+            : inst.species === SPECIES_BROADLEAF || inst.species === SPECIES_AUTUMN_BROADLEAF || inst.species === SPECIES_WILLOW
               ? broadClumps
               : mixedClumps;
         for (let k = 0; k < 16; k++) target.push(_m4.elements[k]);
@@ -623,13 +726,35 @@ export class VegetationSystem {
       }
 
       if (inst.isUndergrowth) {
-        _pos.set(inst.wx, h - 0.18, inst.wz);
+        const gk = inst.groundKind ?? (inst.species === SPECIES_BROADLEAF || hash2D(Math.round(inst.wx), Math.round(inst.wz), 8819) > 0.52 ? 'fern' : 'bush');
+        if (gk === 'fallenLog') {
+          // Horizontal fallen trunk resting naturally on forest floor
+          const logLen = inst.widthM;
+          const logRad = inst.heightM * 0.5;
+          _pos.set(inst.wx, h + logRad * 0.48, inst.wz);
+          _euler.set(0, inst.yaw, Math.PI * 0.5 + (inst.tilt ?? 0));
+          _quat.setFromEuler(_euler);
+          _scale.set(logRad, logLen, logRad);
+          _m4.compose(_pos, _quat, _scale);
+          for (let k = 0; k < 16; k++) fallenLogs.push(_m4.elements[k]);
+          undergrowthCount++;
+          continue;
+        }
+        _pos.set(inst.wx, h - (gk === 'mushroom' ? 0.04 : 0.14), inst.wz);
         _euler.set(0, inst.yaw, 0);
         _quat.setFromEuler(_euler);
         _scale.set(inst.widthM, inst.heightM, inst.widthM);
         _m4.compose(_pos, _quat, _scale);
-        const useFern = inst.species === SPECIES_BROADLEAF || hash2D(Math.round(inst.wx), Math.round(inst.wz), 8819) > 0.52;
-        const target = useFern ? ferns : bushes;
+        const target =
+          gk === 'fern'
+            ? ferns
+            : gk === 'grass'
+              ? grass
+              : gk === 'tallGrass'
+                ? tallGrass
+                : gk === 'mushroom'
+                  ? mushrooms
+                  : bushes;
         for (let k = 0; k < 16; k++) target.push(_m4.elements[k]);
         undergrowthCount++;
         continue;
@@ -640,7 +765,10 @@ export class VegetationSystem {
       _quat.setFromEuler(_euler);
 
       const crownBaseFrac =
-        inst.species === SPECIES_DWARF_PINE
+        inst.species === SPECIES_DWARF_PINE ||
+        inst.species === SPECIES_PINE ||
+        inst.species === SPECIES_WILLOW ||
+        inst.species === SPECIES_DEAD_TREE
           ? 0.0
           : inst.species === SPECIES_CONIFER
             ? 0.14
@@ -657,19 +785,34 @@ export class VegetationSystem {
             ? broads
             : inst.species === SPECIES_BIRCH
               ? birches
-              : dwarves;
+              : inst.species === SPECIES_PINE
+                ? pines
+                : inst.species === SPECIES_WILLOW
+                  ? willows
+                  : inst.species === SPECIES_AUTUMN_BROADLEAF
+                    ? autumns
+                    : inst.species === SPECIES_DEAD_TREE
+                      ? deadTrees
+                      : dwarves;
       for (let k = 0; k < 16; k++) crownTarget.push(_m4.elements[k]);
 
       if (inst.species !== SPECIES_DWARF_PINE && inst.trunkRadiusM > 0) {
-        const trunkH = inst.heightM * (inst.species === SPECIES_CONIFER ? 0.68 : 0.60);
-        _pos.set(inst.wx, h - 0.35, inst.wz);
-        _scale.set(inst.trunkRadiusM, trunkH, inst.trunkRadiusM);
-        _m4.compose(_pos, _quat, _scale);
-        for (let k = 0; k < 16; k++) trunks.push(_m4.elements[k]);
+        // Pine, willow, and deadTree textures already draw their own trunk base; still register collision!
+        if (
+          inst.species !== SPECIES_PINE &&
+          inst.species !== SPECIES_WILLOW &&
+          inst.species !== SPECIES_DEAD_TREE
+        ) {
+          const trunkH = inst.heightM * (inst.species === SPECIES_CONIFER ? 0.68 : 0.60);
+          _pos.set(inst.wx, h - 0.35, inst.wz);
+          _scale.set(inst.trunkRadiusM, trunkH, inst.trunkRadiusM);
+          _m4.compose(_pos, _quat, _scale);
+          for (let k = 0; k < 16; k++) trunks.push(_m4.elements[k]);
+        }
         trunksColl.push({ x: inst.wx, z: inst.wz, radius: inst.trunkRadiusM });
       }
 
-      if (casters.length < 18) {
+      if (inst.species !== SPECIES_DEAD_TREE && casters.length < 18) {
         casters.push({ x: inst.wx, y: h, z: inst.wz, radius: clamp(inst.widthM * 0.42, 1.8, 5.4) });
       }
       treeCount++;
@@ -691,9 +834,17 @@ export class VegetationSystem {
       broads: new Float32Array(broads),
       birches: new Float32Array(birches),
       dwarves: new Float32Array(dwarves),
+      pines: new Float32Array(pines),
+      willows: new Float32Array(willows),
+      autumns: new Float32Array(autumns),
+      deadTrees: new Float32Array(deadTrees),
       trunks: new Float32Array(trunks),
+      fallenLogs: new Float32Array(fallenLogs),
       bushes: new Float32Array(bushes),
       ferns: new Float32Array(ferns),
+      grass: new Float32Array(grass),
+      tallGrass: new Float32Array(tallGrass),
+      mushrooms: new Float32Array(mushrooms),
       coniferClumps: new Float32Array(coniferClumps),
       broadClumps: new Float32Array(broadClumps),
       mixedClumps: new Float32Array(mixedClumps),
@@ -815,9 +966,17 @@ export class VegetationSystem {
     this.resetBucket(this.nearBroads);
     this.resetBucket(this.nearBirches);
     this.resetBucket(this.nearDwarves);
+    this.resetBucket(this.nearPines);
+    this.resetBucket(this.nearWillows);
+    this.resetBucket(this.nearAutumns);
+    this.resetBucket(this.nearDeadTrees);
     this.resetBucket(this.nearTrunks);
+    this.resetBucket(this.nearFallenLogs);
     this.resetBucket(this.nearBushes);
     this.resetBucket(this.nearFerns);
+    this.resetBucket(this.nearGrass);
+    this.resetBucket(this.nearTallGrass);
+    this.resetBucket(this.nearMushrooms);
     this.resetBucket(this.midConiferClumps);
     this.resetBucket(this.midBroadClumps);
     this.resetBucket(this.midMixedClumps);
@@ -859,11 +1018,23 @@ export class VegetationSystem {
         const a3 = this.appendBucket(this.nearBirches, c.birches, budget);
         budget -= a3;
         const a4 = this.appendBucket(this.nearDwarves, c.dwarves, budget);
-        nearUsed += a1 + a2 + a3 + a4;
+        budget -= a4;
+        const a5 = this.appendBucket(this.nearPines, c.pines, budget);
+        budget -= a5;
+        const a6 = this.appendBucket(this.nearWillows, c.willows, budget);
+        budget -= a6;
+        const a7 = this.appendBucket(this.nearAutumns, c.autumns, budget);
+        budget -= a7;
+        const a8 = this.appendBucket(this.nearDeadTrees, c.deadTrees, budget);
+        nearUsed += a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8;
         this.appendBucket(this.nearTrunks, c.trunks, maxNearTrees - this.nearTrunks.used);
       }
+      undergrowthUsed += this.appendBucket(this.nearFallenLogs, c.fallenLogs);
       undergrowthUsed += this.appendBucket(this.nearBushes, c.bushes);
       undergrowthUsed += this.appendBucket(this.nearFerns, c.ferns);
+      undergrowthUsed += this.appendBucket(this.nearGrass, c.grass);
+      undergrowthUsed += this.appendBucket(this.nearTallGrass, c.tallGrass);
+      undergrowthUsed += this.appendBucket(this.nearMushrooms, c.mushrooms);
     }
 
     const visibleMid: Array<{ cell: CachedCell; distSq: number }> = [];
@@ -894,9 +1065,17 @@ export class VegetationSystem {
     this.finalizeBucket(this.nearBroads);
     this.finalizeBucket(this.nearBirches);
     this.finalizeBucket(this.nearDwarves);
+    this.finalizeBucket(this.nearPines);
+    this.finalizeBucket(this.nearWillows);
+    this.finalizeBucket(this.nearAutumns);
+    this.finalizeBucket(this.nearDeadTrees);
     this.finalizeBucket(this.nearTrunks);
+    this.finalizeBucket(this.nearFallenLogs);
     this.finalizeBucket(this.nearBushes);
     this.finalizeBucket(this.nearFerns);
+    this.finalizeBucket(this.nearGrass);
+    this.finalizeBucket(this.nearTallGrass);
+    this.finalizeBucket(this.nearMushrooms);
     this.finalizeBucket(this.midConiferClumps);
     this.finalizeBucket(this.midBroadClumps);
     this.finalizeBucket(this.midMixedClumps);
@@ -1027,9 +1206,17 @@ export class VegetationSystem {
     this.disposeBucket(this.nearBroads);
     this.disposeBucket(this.nearBirches);
     this.disposeBucket(this.nearDwarves);
+    this.disposeBucket(this.nearPines);
+    this.disposeBucket(this.nearWillows);
+    this.disposeBucket(this.nearAutumns);
+    this.disposeBucket(this.nearDeadTrees);
     this.disposeBucket(this.nearTrunks);
+    this.disposeBucket(this.nearFallenLogs);
     this.disposeBucket(this.nearBushes);
     this.disposeBucket(this.nearFerns);
+    this.disposeBucket(this.nearGrass);
+    this.disposeBucket(this.nearTallGrass);
+    this.disposeBucket(this.nearMushrooms);
     this.disposeBucket(this.midConiferClumps);
     this.disposeBucket(this.midBroadClumps);
     this.disposeBucket(this.midMixedClumps);
@@ -1039,9 +1226,16 @@ export class VegetationSystem {
     this.broadMat.dispose();
     this.birchMat.dispose();
     this.dwarfMat.dispose();
+    this.pineMat.dispose();
+    this.willowMat.dispose();
+    this.autumnMat.dispose();
+    this.deadTreeMat.dispose();
     this.trunkMat.dispose();
     this.bushMat.dispose();
     this.fernMat.dispose();
+    this.grassMat.dispose();
+    this.tallGrassMat.dispose();
+    this.mushroomMat.dispose();
     this.coniferClumpMat.dispose();
     this.broadClumpMat.dispose();
     this.mixedClumpMat.dispose();

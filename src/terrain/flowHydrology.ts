@@ -1410,7 +1410,7 @@ export function buildRiversAndCarve(
       const interiorCutM = 0.42;
       const edgeTuckClearM = Math.max(bankEdgeClearM, 0.52);
       const touchedDry = new Uint8Array(total);
-      const dryMinReq = new Float32Array(total).fill(-Infinity);
+      const dryFloor = new Float32Array(minBankClamp);
       let anyDryTouched = false;
       let anyChanged = false;
 
@@ -1422,6 +1422,8 @@ export function buildRiversAndCarve(
         return hz * gridSize + hx;
       };
 
+      // Pass 1: carve any wet interior below water and raise immediate dry shoreline cells NOW
+      // so edge-tuck checks below see updated dry bank heights (never stale pre-lift heights).
       for (let ti = 0; ti < waterTiles.length; ti++) {
         const tile = waterTiles[ti];
         const tn = tile.gridSize;
@@ -1448,8 +1450,6 @@ export function buildRiversAndCarve(
             const hi = hRow + hx;
 
             if (sd <= 0) {
-              // Ensure wet bed strictly sits below final smoothed water surface
-              // (gives margin above validator's 0.3 m interior threshold).
               const minClear = sd <= wetInteriorSdf ? interiorCutM : Math.max(0.22, lerp(0.22, interiorCutM, clamp(-sd / Math.abs(wetInteriorSdf), 0, 1)));
               const targetBed = wy - minClear;
               if (heights[hi] > targetBed) {
@@ -1459,20 +1459,32 @@ export function buildRiversAndCarve(
                 anyChanged = true;
               }
             } else if (!isWet[hi]) {
-              // Dry shoreline tuck: never raise ground inside any wet body
               const reqY = wy + edgeTuckClearM;
-              if (reqY > dryMinReq[hi]) {
-                dryMinReq[hi] = reqY;
-                touchedDry[hi] = 1;
-                anyDryTouched = true;
+              if (reqY > dryFloor[hi]) dryFloor[hi] = reqY;
+              if (reqY > heights[hi]) {
+                heights[hi] = reqY;
+                anyChanged = true;
               }
+              touchedDry[hi] = 1;
+              anyDryTouched = true;
             }
           }
         }
       }
 
-      // Second quick pass: ensure exact WATER_EDGE_TUCK_M iso-edge crossings on tile grids
-      // sit at or below terrain by gently raising ONLY the dry endpoint of any crossing edge.
+      // Pass 2: ensure exact WATER_EDGE_TUCK_M iso-edge crossings on tile grids sit at or below terrain
+      // without 1/tiny_w amplification spikes (when both endpoints are dry, distribute along the crossing gradient;
+      // when one is wet, clamp weight safely >= 0.35 and apply immediately so consecutive edges converge smoothly).
+      const liftDryVertex = (idx: number, req: number) => {
+        if (req > dryFloor[idx]) dryFloor[idx] = req;
+        if (req > heights[idx]) {
+          heights[idx] = req;
+          anyChanged = true;
+        }
+        touchedDry[idx] = 1;
+        anyDryTouched = true;
+      };
+
       const checkEdgeTuck = (
         ax: number, az: number, ad: number, ay: number,
         bx: number, bz: number, bd: number, by: number,
@@ -1489,80 +1501,89 @@ export function buildRiversAndCarve(
         if (idxA < 0 || idxB < 0) return;
         const hA = heights[idxA];
         const hB = heights[idxB];
-        const ih = hA + (hB - hA) * t;
-        if (iy > ih - 0.04) {
-          const deficit = iy + 0.08 - ih;
-          if (!inA && !isWet[idxA]) {
-            const w = Math.max(0.15, 1 - t);
-            const req = hA + deficit / w;
-            if (req > dryMinReq[idxA]) {
-              dryMinReq[idxA] = req;
-              touchedDry[idxA] = 1;
-              anyDryTouched = true;
-            }
-          } else if (!inB && !isWet[idxB]) {
-            const w = Math.max(0.15, t);
-            const req = hB + deficit / w;
-            if (req > dryMinReq[idxB]) {
-              dryMinReq[idxB] = req;
-              touchedDry[idxB] = 1;
-              anyDryTouched = true;
-            }
-          }
+        const wA = 1 - t;
+        const wB = t;
+        const ih = hA * wA + hB * wB;
+        if (iy <= ih - 0.04) return;
+
+        const deficit = iy + 0.08 - ih;
+        const wetA = isWet[idxA] === 1;
+        const wetB = isWet[idxB] === 1;
+
+        if (!wetA && !wetB) {
+          // Minimum-norm distribution along (wA, wB): denom wA^2 + wB^2 >= 0.5 always,
+          // so neither dry vertex can ever blow up by 1/tiny_w when t is near 0 or 1.
+          const normSq = Math.max(0.5, wA * wA + wB * wB);
+          liftDryVertex(idxA, hA + (deficit * wA) / normSq);
+          liftDryVertex(idxB, hB + (deficit * wB) / normSq);
+        } else if (!wetA && wetB) {
+          const w = Math.max(0.35, wA);
+          liftDryVertex(idxA, hA + deficit / w);
+        } else if (wetA && !wetB) {
+          const w = Math.max(0.35, wB);
+          liftDryVertex(idxB, hB + deficit / w);
         }
       };
 
-      for (let ti = 0; ti < waterTiles.length; ti++) {
-        const tile = waterTiles[ti];
-        const tn = tile.gridSize;
-        const step = tile.sizeM / Math.max(1, tn - 1);
-        for (let iz = 0; iz < tn - 1; iz++) {
-          const z0 = tile.minZ + iz * step;
-          const z1 = z0 + step;
-          const r0 = iz * tn;
-          const r1 = r0 + tn;
-          for (let ix = 0; ix < tn - 1; ix++) {
-            const i00 = r0 + ix;
-            const i10 = i00 + 1;
-            const i01 = r1 + ix;
-            const i11 = i01 + 1;
-            const d00 = tile.sdf[i00];
-            const d10 = tile.sdf[i10];
-            const d01 = tile.sdf[i01];
-            const d11 = tile.sdf[i11];
-            if (d00 > WATER_EDGE_TUCK_M && d10 > WATER_EDGE_TUCK_M && d01 > WATER_EDGE_TUCK_M && d11 > WATER_EDGE_TUCK_M) continue;
-            if (d00 <= WATER_EDGE_TUCK_M && d10 <= WATER_EDGE_TUCK_M && d01 <= WATER_EDGE_TUCK_M && d11 <= WATER_EDGE_TUCK_M) continue;
-            const x0 = tile.minX + ix * step;
-            const x1 = x0 + step;
-            const y00 = tile.level[i00];
-            const y10 = tile.level[i10];
-            const y01 = tile.level[i01];
-            const y11 = tile.level[i11];
-            checkEdgeTuck(x0, z0, d00, y00, x1, z0, d10, y10);
-            checkEdgeTuck(x0, z0, d00, y00, x0, z1, d01, y01);
-            checkEdgeTuck(x1, z0, d10, y10, x0, z1, d01, y01);
-            checkEdgeTuck(x1, z0, d10, y10, x1, z1, d11, y11);
-            checkEdgeTuck(x0, z1, d01, y01, x1, z1, d11, y11);
+      for (let edgePass = 0; edgePass < 2; edgePass++) {
+        for (let ti = 0; ti < waterTiles.length; ti++) {
+          const tile = waterTiles[ti];
+          const tn = tile.gridSize;
+          const step = tile.sizeM / Math.max(1, tn - 1);
+          for (let iz = 0; iz < tn - 1; iz++) {
+            const z0 = tile.minZ + iz * step;
+            const z1 = z0 + step;
+            const r0 = iz * tn;
+            const r1 = r0 + tn;
+            for (let ix = 0; ix < tn - 1; ix++) {
+              const i00 = r0 + ix;
+              const i10 = i00 + 1;
+              const i01 = r1 + ix;
+              const i11 = i01 + 1;
+              const d00 = tile.sdf[i00];
+              const d10 = tile.sdf[i10];
+              const d01 = tile.sdf[i01];
+              const d11 = tile.sdf[i11];
+              if (d00 > WATER_EDGE_TUCK_M && d10 > WATER_EDGE_TUCK_M && d01 > WATER_EDGE_TUCK_M && d11 > WATER_EDGE_TUCK_M) continue;
+              if (d00 <= WATER_EDGE_TUCK_M && d10 <= WATER_EDGE_TUCK_M && d01 <= WATER_EDGE_TUCK_M && d11 <= WATER_EDGE_TUCK_M) continue;
+              const x0 = tile.minX + ix * step;
+              const x1 = x0 + step;
+              const y00 = tile.level[i00];
+              const y10 = tile.level[i10];
+              const y01 = tile.level[i01];
+              const y11 = tile.level[i11];
+              checkEdgeTuck(x0, z0, d00, y00, x1, z0, d10, y10);
+              checkEdgeTuck(x0, z0, d00, y00, x0, z1, d01, y01);
+              checkEdgeTuck(x1, z0, d10, y10, x0, z1, d01, y01);
+              checkEdgeTuck(x1, z0, d10, y10, x1, z1, d11, y11);
+              checkEdgeTuck(x0, z1, d01, y01, x1, z1, d11, y11);
+            }
           }
         }
       }
 
       if (anyDryTouched) {
-        for (let i = 0; i < total; i++) {
-          if (touchedDry[i] && dryMinReq[i] > heights[i]) {
-            heights[i] = dryMinReq[i];
-            anyChanged = true;
+        // Dilate the dry smooth mask by 1 ring outward so raised shorelines taper smoothly into banks
+        const smoothDry = new Uint8Array(touchedDry);
+        for (let z = 1; z < gridSize - 1; z++) {
+          const row = z * gridSize;
+          for (let x = 1; x < gridSize - 1; x++) {
+            const i = row + x;
+            if (!touchedDry[i]) continue;
+            if (!isWet[i - 1]) smoothDry[i - 1] = 1;
+            if (!isWet[i + 1]) smoothDry[i + 1] = 1;
+            if (!isWet[i - gridSize]) smoothDry[i - gridSize] = 1;
+            if (!isWet[i + gridSize]) smoothDry[i + gridSize] = 1;
           }
         }
-        // Smooth touched dry bank cells gently without dropping below dryMinReq
         const rBuf = new Float32Array(total);
-        for (let pass = 0; pass < 2; pass++) {
+        for (let pass = 0; pass < 3; pass++) {
           rBuf.set(heights);
           for (let z = 1; z < gridSize - 1; z++) {
             const row = z * gridSize;
             for (let x = 1; x < gridSize - 1; x++) {
               const i = row + x;
-              if (!touchedDry[i] || isWet[i]) continue;
+              if (!smoothDry[i] || isWet[i]) continue;
               let sum = heights[i] * 2;
               let wt = 2;
               if (!isWet[i - 1]) { sum += heights[i - 1]; wt += 1; }
@@ -1570,12 +1591,13 @@ export function buildRiversAndCarve(
               if (!isWet[i - gridSize]) { sum += heights[i - gridSize]; wt += 1; }
               if (!isWet[i + gridSize]) { sum += heights[i + gridSize]; wt += 1; }
               let nextH = sum / wt;
-              if (dryMinReq[i] > nextH) nextH = dryMinReq[i];
+              if (dryFloor[i] > nextH) nextH = dryFloor[i];
               rBuf[i] = nextH;
             }
           }
           heights.set(rBuf);
         }
+        anyChanged = true;
       }
 
       if (anyChanged) {
