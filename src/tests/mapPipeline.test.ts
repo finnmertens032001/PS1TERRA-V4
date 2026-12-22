@@ -329,23 +329,23 @@ describe('heightmap-only map pipeline & automatic hydrology', () => {
     expect(defaultWidthForClass('main', 1, 1, 400)).toBeCloseTo(400, 1);
     expect(defaultWidthForClass('main', 1, 1, 2000)).toBeCloseTo(2000, 1);
 
-    // Depth grows much more slowly than width: streams 0.3-1m, rivers 1.5-5m, main 5-15m
+    // Depth formula: clamp(0.3 * width^0.55, 0.5, 20) * depthSlider
     const streamDMin = depthFromWidth(2, 'stream', 1);
     const streamDMax = depthFromWidth(10, 'stream', 1);
-    expect(streamDMin).toBeGreaterThanOrEqual(0.3);
-    expect(streamDMax).toBeLessThanOrEqual(1.05);
+    expect(streamDMin).toBeCloseTo(0.5, 2);
+    expect(streamDMax).toBeCloseTo(0.3 * Math.pow(10, 0.55), 2);
 
     const riverDMin = depthFromWidth(15, 'river', 1);
     const riverDMax = depthFromWidth(80, 'river', 1);
-    expect(riverDMin).toBeGreaterThanOrEqual(1.4);
-    expect(riverDMax).toBeLessThanOrEqual(5.2);
+    expect(riverDMin).toBeCloseTo(0.3 * Math.pow(15, 0.55), 2);
+    expect(riverDMax).toBeCloseTo(0.3 * Math.pow(80, 0.55), 2);
 
     const mainDMin = depthFromWidth(200, 'main', 1);
     const mainDMax = depthFromWidth(2000, 'main', 1);
-    expect(mainDMin).toBeGreaterThanOrEqual(4.8);
-    expect(mainDMax).toBeLessThanOrEqual(16.0);
-    // Width jumps 10x (200 -> 2000), depth grows < 3x
-    expect(mainDMax / mainDMin).toBeLessThan(3.0);
+    expect(mainDMin).toBeCloseTo(0.3 * Math.pow(200, 0.55), 2);
+    expect(mainDMax).toBeCloseTo(Math.min(20, 0.3 * Math.pow(2000, 0.55)), 2);
+    // Width jumps 10x (200 -> 2000), depth grows < 4x
+    expect(mainDMax / mainDMin).toBeLessThan(4.0);
 
     // Real river width detection from synthetic 360 m wide vertical river strip offset slightly from centerline
     const maskSize = 101;

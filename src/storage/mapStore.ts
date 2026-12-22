@@ -1,9 +1,9 @@
 /**
- * IndexedDB saved map store plus JSON/base64 .psxmap export & import (v3, includes user water edits).
- * Backward-compatible reading of v2 saved maps (defaults waterEdits/lakes to []).
+ * IndexedDB saved map store plus JSON/base64 .psxmap export & import (v4, versioned hydrology).
+ * Backward-compatible reading of v2/v3 saved maps (flags old saves for automatic regeneration).
  */
 
-import type { GeneratedMapData, MapPreviewData, SavedMapMeta } from '../terrain/mapTypes';
+import { MAP_DATA_VERSION, type GeneratedMapData, type MapPreviewData, type SavedMapMeta } from '../terrain/mapTypes';
 
 const DB_NAME = 'psx-saved-maps';
 const DB_VERSION = 1;
@@ -51,12 +51,15 @@ export async function listSavedMaps(): Promise<SavedMapMeta[]> {
   });
 }
 
-export async function saveMapToDb(name: string, data: GeneratedMapData, existingId?: string): Promise<SavedMapMeta> {
+export async function saveMapToDb(name: string, data: GeneratedMapData, existingId?: string, overrideVersion?: number): Promise<SavedMapMeta> {
   const id = existingId ?? makeMapId();
+  const version = overrideVersion ?? data.version ?? MAP_DATA_VERSION;
+  data.version = version;
   const meta: SavedMapMeta = {
     id,
     name: name.trim() || `${data.params.lat.toFixed(3)}, ${data.params.lon.toFixed(3)}`,
     createdAt: Date.now(),
+    version,
     params: { ...data.params },
     sizeM: data.sizeM,
     gridSize: data.gridSize,
@@ -76,7 +79,9 @@ export async function saveMapToDb(name: string, data: GeneratedMapData, existing
   return meta;
 }
 
-export async function loadMapFromDb(id: string): Promise<{ meta: SavedMapMeta; data: GeneratedMapData } | null> {
+export async function loadMapFromDb(
+  id: string,
+): Promise<{ meta: SavedMapMeta; data: GeneratedMapData; needsRegenerate: boolean } | null> {
   const db = await openDb();
   if (!db) return null;
   return new Promise((resolve) => {
@@ -93,7 +98,8 @@ export async function loadMapFromDb(id: string): Promise<{ meta: SavedMapMeta; d
           data.riverOverrides = data.riverOverrides ?? {};
           data.preview.lakes = data.preview.lakes ?? [];
           data.preview.editMetas = data.preview.editMetas ?? [];
-          resolve({ meta, data });
+          const ver = data.version ?? meta.version ?? 3;
+          resolve({ meta, data, needsRegenerate: ver < MAP_DATA_VERSION });
         } else {
           resolve(null);
         }
@@ -192,10 +198,11 @@ interface SerializedWaterTile {
   level: string;
 }
 
-interface ExportedMapFileV3 {
-  format: 'psx-terrain-map-v3' | 'psx-terrain-map-v2';
+interface ExportedMapFileV4 {
+  format: 'psx-terrain-map-v4' | 'psx-terrain-map-v3' | 'psx-terrain-map-v2';
   meta: SavedMapMeta;
   data: {
+    version?: number;
     params: GeneratedMapData['params'];
     sizeM: number;
     halfM: number;
@@ -245,10 +252,12 @@ interface ExportedMapFileV3 {
 export function serializeMapToBlob(meta: SavedMapMeta, data: GeneratedMapData): Blob {
   const sLakes = serializeLakes(data.lakes ?? []);
   const pLakes = serializeLakes(data.preview.lakes ?? []);
-  const payload: ExportedMapFileV3 = {
-    format: 'psx-terrain-map-v3',
-    meta,
+  const version = data.version ?? meta.version ?? MAP_DATA_VERSION;
+  const payload: ExportedMapFileV4 = {
+    format: 'psx-terrain-map-v4',
+    meta: { ...meta, version },
     data: {
+      version,
       params: data.params,
       sizeM: data.sizeM,
       halfM: data.halfM,
@@ -321,15 +330,23 @@ export function triggerMapDownload(meta: SavedMapMeta, data: GeneratedMapData): 
 
 export async function importMapFile(file: File): Promise<SavedMapMeta> {
   const text = await file.text();
-  const parsed = JSON.parse(text) as ExportedMapFileV3;
+  const parsed = JSON.parse(text) as ExportedMapFileV4;
   if (
     !parsed ||
-    (parsed.format !== 'psx-terrain-map-v3' && parsed.format !== 'psx-terrain-map-v2') ||
+    (parsed.format !== 'psx-terrain-map-v4' &&
+      parsed.format !== 'psx-terrain-map-v3' &&
+      parsed.format !== 'psx-terrain-map-v2') ||
     !parsed.meta ||
     !parsed.data
   ) {
     throw new Error('Invalid or outdated .psxmap file format');
   }
+  const importedVersion =
+    parsed.format === 'psx-terrain-map-v4'
+      ? parsed.data.version ?? parsed.meta.version ?? MAP_DATA_VERSION
+      : parsed.format === 'psx-terrain-map-v3'
+        ? 3
+        : 2;
   const p = parsed.data.preview;
   const preview: MapPreviewData = {
     gridSize: p.gridSize,
@@ -350,6 +367,7 @@ export async function importMapFile(file: File): Promise<SavedMapMeta> {
     seaLevelY: p.seaLevelY ?? null,
   };
   const data: GeneratedMapData = {
+    version: importedVersion,
     params: {
       ...parsed.data.params,
       mainRiverWidthM: parsed.data.params.mainRiverWidthM ?? 400,
@@ -390,5 +408,5 @@ export async function importMapFile(file: File): Promise<SavedMapMeta> {
     riverOverrides: parsed.data.riverOverrides ?? {},
     preview,
   };
-  return saveMapToDb(parsed.meta.name, data);
+  return saveMapToDb(parsed.meta.name, data, undefined, importedVersion);
 }

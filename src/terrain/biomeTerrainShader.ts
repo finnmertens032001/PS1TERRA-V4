@@ -196,9 +196,12 @@ export function createBiomeTerrainMaterial(
           col = mix(col, bCol, clamp(bW, 0.0, 1.0));
         }
 
-        // Side-projected cracked cliff rock on steep slopes
+        // Side-projected cracked cliff rock on steep slopes (suppressed on gentle natural riverbanks)
         float slope = 1.0 - clamp(vBiomeWorldNormal.y, 0.0, 1.0);
-        float cliffMask = smoothstep(0.14, 0.34, slope);
+        float bankFactor = clamp(bW, 0.0, 1.0);
+        float cliffStart = mix(0.18, 0.44, bankFactor);
+        float cliffEnd = mix(0.38, 0.64, bankFactor);
+        float cliffMask = smoothstep(cliffStart, cliffEnd, slope);
         if (cliffMask > 0.01) {
           vec3 nAbs = abs(vBiomeWorldNormal);
           vec2 cliffUv = (nAbs.x > nAbs.z) ? vBiomeWorldPos.zy * 0.036 : vBiomeWorldPos.xy * 0.036;

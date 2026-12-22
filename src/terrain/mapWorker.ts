@@ -19,6 +19,7 @@ import {
 import {
   ANALYSIS_GRID_SIZE,
   HEIGHTFIELD_SPACING_M,
+  MAP_DATA_VERSION,
   PREVIEW_GRID_SIZE,
   type CoarseReliefData,
   type ComputedLakeMesh,
@@ -310,6 +311,7 @@ ctx.onmessage = (ev: MessageEvent<MapWorkerRequest>) => {
       }
 
       const data: GeneratedMapData = {
+        version: MAP_DATA_VERSION,
         params: { ...area.params, ...sliders },
         sizeM: area.sizeM,
         halfM: area.halfM,

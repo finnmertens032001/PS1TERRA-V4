@@ -48,27 +48,17 @@ export function defaultWidthForClass(
 }
 
 /**
- * Depth grows much more slowly than width:
- * - streams (2-10 m): 0.3 - 1.0 m
- * - rivers (15-80 m): 1.5 - 5.0 m
- * - main rivers (200-600..2000 m): 5.0 - 15.0 m
+ * River depth formula:
+ * clamp(0.3 * width^0.55, 0.5, 20) * depthScale.
  */
 export function depthFromWidth(
   widthM: number,
-  riverClass: RiverClass,
+  _riverClass: RiverClass,
   depthScale: number,
 ): number {
   const w = Math.max(1.5, widthM);
-  let base: number;
-  if (riverClass === 'stream') {
-    base = clamp(0.18 + Math.pow(w / 10, 0.65) * 0.82, 0.3, 1.05);
-  } else if (riverClass === 'river') {
-    base = clamp(0.85 + Math.pow(w / 80, 0.55) * 4.15, 1.4, 5.2);
-  } else {
-    const t = clamp(Math.log10(w / 80) / Math.log10(2000 / 80), 0, 1.2);
-    base = clamp(4.8 + Math.pow(Math.max(0, t), 0.8) * 10.2, 4.8, 16.0);
-  }
-  return clamp(base * clamp(depthScale, 0.2, 3.0), 0.25, 28);
+  const base = clamp(0.3 * Math.pow(w, 0.55), 0.5, 20.0);
+  return clamp(base * clamp(depthScale, 0.2, 3.0), 0.2, 40);
 }
 
 function sampleWaterMask(grid: ImageryWaterGrid, wx: number, wz: number): number {
@@ -238,8 +228,12 @@ function resampleUniform(pts: RiverPathPoint[], targetSpacingM: number): RiverPa
   return out;
 }
 
-/** Catmull-Rom spline evaluation with pinned start/end points. */
-function evalCatmullRom(pts: RiverPathPoint[], samplesPerSeg: number): RiverPathPoint[] {
+/** Catmull-Rom spline evaluation with pinned start/end points and optional valley guard. */
+function evalCatmullRom(
+  pts: RiverPathPoint[],
+  samplesPerSeg: number,
+  sampleElev?: (wx: number, wz: number) => number,
+): RiverPathPoint[] {
   if (pts.length < 3) return pts.map((p) => ({ ...p }));
   const out: RiverPathPoint[] = [];
   const n = pts.length;
@@ -249,16 +243,39 @@ function evalCatmullRom(pts: RiverPathPoint[], samplesPerSeg: number): RiverPath
     const p1 = pts[i];
     const p2 = pts[i + 1];
     const p3 = pts[Math.min(n - 1, i + 2)];
-    const steps = i === n - 2 ? samplesPerSeg : samplesPerSeg;
+    const steps = samplesPerSeg;
+    const h1 = sampleElev ? sampleElev(p1.x, p1.z) : 0;
+    const h2 = sampleElev ? sampleElev(p2.x, p2.z) : 0;
+    const maxRise = Math.max(1.2, Math.max(p1.depthM, p2.depthM) * 0.55);
+
     for (let s = 0; s < steps; s++) {
       const t = s / steps;
       const t2 = t * t;
       const t3 = t2 * t;
       const cr = (a: number, b: number, c: number, d: number) =>
         0.5 * ((2 * b) + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3);
+      let x = cr(p0.x, p1.x, p2.x, p3.x);
+      let z = cr(p0.z, p1.z, p2.z, p3.z);
+      if (sampleElev && s > 0) {
+        const lx = lerp(p1.x, p2.x, t);
+        const lz = lerp(p1.z, p2.z, t);
+        const baseH = lerp(h1, h2, t);
+        const candH = sampleElev(x, z);
+        const midH = sampleElev((x + lx) * 0.5, (z + lz) * 0.5);
+        // Reject/pull back spline overshoot that pushes up a valley side or across a ridge
+        if (candH > baseH + maxRise || midH > baseH + maxRise) {
+          const allow = (candH - baseH) > 0 ? clamp(maxRise / Math.max(0.01, candH - baseH), 0, 1) * 0.5 : 0;
+          x = lerp(lx, x, allow);
+          z = lerp(lz, z, allow);
+          if (sampleElev(x, z) > baseH + maxRise) {
+            x = lx;
+            z = lz;
+          }
+        }
+      }
       out.push({
-        x: cr(p0.x, p1.x, p2.x, p3.x),
-        z: cr(p0.z, p1.z, p2.z, p3.z),
+        x,
+        z,
         y: lerp(p1.y, p2.y, t),
         widthM: Math.max(1.5, lerp(p1.widthM, p2.widthM, t)),
         depthM: Math.max(0.2, lerp(p1.depthM, p2.depthM, t)),
@@ -299,17 +316,50 @@ export function computePathCurvature(pts: RiverPathPoint[]): void {
 }
 
 /**
- * Full smoothing pipeline:
+ * Checks whether moving a point from (ox, oz) to (cx, cz) climbs a valley wall or crosses a ridge
+ * relative to neighbors (ax, az) and (bx, bz).
+ */
+function moveClimbsTerrainOrRidge(
+  sampleElev: (wx: number, wz: number) => number,
+  ox: number,
+  oz: number,
+  cx: number,
+  cz: number,
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+  maxClimbM: number,
+): boolean {
+  const oldH = sampleElev(ox, oz);
+  const candH = sampleElev(cx, cz);
+  const refH = Math.max(oldH, Math.min(sampleElev(ax, az), sampleElev(bx, bz)));
+  if (candH > oldH + maxClimbM && candH > refH + maxClimbM * 0.5) return true;
+  // Also reject moves that push the connecting segments across a ridge
+  for (const t of [0.33, 0.67]) {
+    const hPrev = sampleElev(lerp(ax, cx, t), lerp(az, cz, t));
+    const hNext = sampleElev(lerp(cx, bx, t), lerp(cz, bz, t));
+    const oPrev = sampleElev(lerp(ax, ox, t), lerp(az, oz, t));
+    const oNext = sampleElev(lerp(ox, bx, t), lerp(oz, bz, t));
+    if (hPrev > Math.max(oPrev, oldH) + maxClimbM * 1.35) return true;
+    if (hNext > Math.max(oNext, oldH) + maxClimbM * 1.35) return true;
+  }
+  return false;
+}
+
+/**
+ * Full XZ smoothing pipeline:
  * 1. Prune tiny loops & zigzags
  * 2. Resample uniformly
- * 3. Fit smooth Catmull-Rom spline (endpoints pinned for clean confluences)
- * 4. Iteratively enforce minimum bend radius >= minBendMult * widthM (default 2.5x)
+ * 3. Fit smooth Catmull-Rom spline (endpoints pinned for clean confluences, valley-guarded)
+ * 4. Iteratively enforce minimum bend radius >= minBendMult * widthM (rejecting moves that climb valley sides/ridges)
  * 5. Compute signed curvature for outer-bend bed deepening
- * 6. Re-enforce monotonic downhill water surface
+ * 6. Keep water surface non-increasing (callers should re-sample terrain along finalized XZ after this)
  */
 export function smoothRiverPath(
   rawPts: RiverPathPoint[],
   minBendMult = 2.5,
+  sampleElev?: (wx: number, wz: number) => number,
 ): RiverPathPoint[] {
   if (rawPts.length < 2) return rawPts.map((p) => ({ ...p }));
 
@@ -321,7 +371,7 @@ export function smoothRiverPath(
   // Keep vertex density compact for fast SDF rasterization while buttery smooth on curves
   const spacingM = clamp(maxW * 0.55, 14, 140);
   const resampled = resampleUniform(pruned, spacingM);
-  const splined = evalCatmullRom(resampled, resampled.length > 40 ? 2 : 3);
+  const splined = evalCatmullRom(resampled, resampled.length > 40 ? 2 : 3, sampleElev);
 
   // Iterative bend-radius relaxation (Laplacian smoothing triggered wherever R < 2.5 * width)
   const n = splined.length;
@@ -358,8 +408,25 @@ export function smoothRiverPath(
         if (radius < minR) {
           const endFade = clamp(Math.min(i, n - 1 - i) / 3, 0.25, 1.0);
           const alpha = clamp(0.45 * (1 - radius / minR) + 0.14, 0.1, 0.52) * endFade;
-          tmpX[i] = lerp(b.x, (a.x + c.x) * 0.5, alpha);
-          tmpZ[i] = lerp(b.z, (a.z + c.z) * 0.5, alpha);
+          const nx = lerp(b.x, (a.x + c.x) * 0.5, alpha);
+          const nz = lerp(b.z, (a.z + c.z) * 0.5, alpha);
+          if (sampleElev) {
+            const maxClimb = Math.max(1.0, b.depthM * 0.5);
+            if (moveClimbsTerrainOrRidge(sampleElev, b.x, b.z, nx, nz, a.x, a.z, c.x, c.z, maxClimb)) {
+              // Try a smaller nudge; if that still climbs, reject completely
+              const hx = lerp(b.x, nx, 0.35);
+              const hz = lerp(b.z, nz, 0.35);
+              if (moveClimbsTerrainOrRidge(sampleElev, b.x, b.z, hx, hz, a.x, a.z, c.x, c.z, maxClimb)) {
+                continue;
+              }
+              tmpX[i] = hx;
+              tmpZ[i] = hz;
+              adjusted = true;
+              continue;
+            }
+          }
+          tmpX[i] = nx;
+          tmpZ[i] = nz;
           adjusted = true;
         }
       }
@@ -375,13 +442,166 @@ export function smoothRiverPath(
   const finalPts = resampleUniform(splined, clamp(maxW * 0.45, 12, 95));
   computePathCurvature(finalPts);
 
-  // Enforce monotonic downhill water surface
+  // Enforce non-increasing water surface (no artificial trenching on flat plains)
   for (let i = 1; i < finalPts.length; i++) {
-    const segLen = Math.hypot(finalPts[i].x - finalPts[i - 1].x, finalPts[i].z - finalPts[i - 1].z);
-    const minDrop = Math.max(0.002, segLen * 0.0011);
-    if (finalPts[i].y > finalPts[i - 1].y - minDrop) {
-      finalPts[i].y = finalPts[i - 1].y - minDrop;
+    if (finalPts[i].y > finalPts[i - 1].y) {
+      finalPts[i].y = finalPts[i - 1].y;
     }
   }
   return finalPts;
+}
+
+export interface RiverProfileResult {
+  points: RiverPathPoint[];
+  /** Raw sampled center elevation at each final point, for cut-depth detection. */
+  rawCenterElev: Float32Array;
+  /** Maximum cut (centerElev - waterY) across the reach. */
+  maxCutM: number;
+}
+
+/**
+ * Samples terrain along a finalized river XZ path at center and both banks every <= 8 m
+ * (plus intermediate samples for wide rivers up to 2000 m). Sets water level to min(samples) - 0.4 m.
+ * Inserts intermediate points wherever steep slopes or dips deviate from linear interpolation
+ * so steep reaches follow the slope as rapids with no flat shelves sticking out in the air.
+ */
+export function sampleRiverProfile(
+  pts: ReadonlyArray<RiverPathPoint>,
+  sampleElev: (wx: number, wz: number) => number,
+  minVisibleWidthM = 8,
+  innerHalfM = Infinity,
+  sampleStepM = 8,
+): RiverProfileResult {
+  if (pts.length === 0) {
+    return { points: [], rawCenterElev: new Float32Array(0), maxCutM: 0 };
+  }
+  if (pts.length === 1) {
+    const p = pts[0];
+    const ch = sampleElev(p.x, p.z);
+    return {
+      points: [{ ...p, y: ch - 0.4 }],
+      rawCenterElev: new Float32Array([ch]),
+      maxCutM: 0.4,
+    };
+  }
+
+  const crossMin = (wx: number, wz: number, nx: number, nz: number, widthM: number): { minH: number; centerH: number } => {
+    const hw = Math.max(minVisibleWidthM, widthM) * 0.5;
+    const centerH = sampleElev(wx, wz);
+    let minH = centerH;
+    const lH = sampleElev(wx + nx * hw, wz + nz * hw);
+    const rH = sampleElev(wx - nx * hw, wz - nz * hw);
+    if (lH < minH) minH = lH;
+    if (rH < minH) minH = rH;
+    if (hw > 36) {
+      const mL = sampleElev(wx + nx * hw * 0.5, wz + nz * hw * 0.5);
+      const mR = sampleElev(wx - nx * hw * 0.5, wz - nz * hw * 0.5);
+      if (mL < minH) minH = mL;
+      if (mR < minH) minH = mR;
+    }
+    if (hw > 160) {
+      for (const f of [-0.75, -0.25, 0.25, 0.75]) {
+        const sH = sampleElev(wx + nx * hw * f, wz + nz * hw * f);
+        if (sH < minH) minH = sH;
+      }
+    }
+    return { minH, centerH };
+  };
+
+  const densePts: RiverPathPoint[] = [];
+  const rawCenters: number[] = [];
+  const padBound = Number.isFinite(innerHalfM) ? innerHalfM + 120 : Infinity;
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const segLen = Math.hypot(dx, dz);
+    if (segLen < 1e-4) continue;
+    const nx = -dz / segLen;
+    const nz = dx / segLen;
+
+    const nearInner =
+      Math.max(Math.abs(a.x), Math.abs(b.x)) <= padBound + Math.max(a.widthM, b.widthM) * 0.5 &&
+      Math.max(Math.abs(a.z), Math.abs(b.z)) <= padBound + Math.max(a.widthM, b.widthM) * 0.5;
+    const step = nearInner ? Math.min(8, Math.max(2, sampleStepM)) : Math.max(32, segLen / 4);
+    const numSteps = Math.max(1, Math.ceil(segLen / step));
+
+    // Sample all <= 8 m points along this segment
+    const segSamples: Array<{ t: number; y: number; centerH: number }> = [];
+    for (let s = 0; s <= numSteps; s++) {
+      const t = s / numSteps;
+      const wx = lerp(a.x, b.x, t);
+      const wz = lerp(a.z, b.z, t);
+      const w = lerp(a.widthM, b.widthM, t);
+      const { minH, centerH } = crossMin(wx, wz, nx, nz, w);
+      segSamples.push({ t, y: minH - 0.4, centerH });
+    }
+
+    // Keep endpoints and greedily split wherever interior samples drop below linear or diverge strongly on rapids
+    const keepIdx: number[] = [0];
+    const splitStack: Array<[number, number]> = [[0, segSamples.length - 1]];
+
+    while (splitStack.length > 0) {
+      const [lo, hi] = splitStack.pop()!;
+      if (hi - lo <= 1) continue;
+      const yLo = segSamples[lo].y;
+      const yHi = segSamples[hi].y;
+      let worstIdx = -1;
+      let worstErr = 0;
+      for (let k = lo + 1; k < hi; k++) {
+        const u = (k - lo) / (hi - lo);
+        const linY = lerp(yLo, yHi, u);
+        const err = Math.abs(segSamples[k].y - linY);
+        // Stricter when terrain dips below linear chord (prevents water floating over dips/steep drops)
+        const threshold = segSamples[k].y < linY ? 0.08 : 0.35;
+        if (err > threshold && err > worstErr) {
+          worstErr = err;
+          worstIdx = k;
+        }
+      }
+      if (worstIdx >= 0) {
+        keepIdx.push(worstIdx);
+        splitStack.push([lo, worstIdx], [worstIdx, hi]);
+      }
+    }
+
+    keepIdx.push(segSamples.length - 1);
+    keepIdx.sort((p, q) => p - q);
+
+    for (let ki = 0; ki < keepIdx.length; ki++) {
+      const k = keepIdx[ki];
+      if (i > 0 && ki === 0) {
+        // Merge with previous endpoint by taking the lower level
+        const prevIdx = densePts.length - 1;
+        if (segSamples[k].y < densePts[prevIdx].y) densePts[prevIdx].y = segSamples[k].y;
+        if (segSamples[k].centerH < rawCenters[prevIdx]) rawCenters[prevIdx] = segSamples[k].centerH;
+        continue;
+      }
+      const sm = segSamples[k];
+      const base = lerpPoint(a, b, sm.t);
+      base.y = sm.y;
+      const prevH = segSamples[Math.max(0, k - 1)].centerH;
+      const nextH = segSamples[Math.min(segSamples.length - 1, k + 1)].centerH;
+      base.slope = Math.max(base.slope, Math.abs(nextH - prevH) / Math.max(1e-3, step * 2));
+      densePts.push(base);
+      rawCenters.push(sm.centerH);
+    }
+  }
+
+  // Recompute curvature after any rapid subdivisions
+  computePathCurvature(densePts);
+
+  let maxCutM = 0;
+  for (let i = 0; i < densePts.length; i++) {
+    const cut = rawCenters[i] - densePts[i].y;
+    if (cut > maxCutM) maxCutM = cut;
+  }
+
+  return {
+    points: densePts,
+    rawCenterElev: Float32Array.from(rawCenters),
+    maxCutM,
+  };
 }

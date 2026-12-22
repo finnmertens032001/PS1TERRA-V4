@@ -124,6 +124,7 @@ export function evaluateRiverAnalyticSdf(
   outBendBias?: Float32Array,
   outHalfWidth?: Float32Array,
   levelPadM?: number,
+  smoothPasses = 10,
 ): boolean {
   const stepX = spanX / Math.max(1, nx - 1);
   const stepZ = spanZ / Math.max(1, nz - 1);
@@ -132,10 +133,21 @@ export function evaluateRiverAnalyticSdf(
   const maxXBound = minX + spanX;
   const maxZBound = minZ + spanZ;
   const minHalfW = Math.max(0.5, minWidthM * 0.5);
+  const smoothstep = (e0: number, e1: number, x: number) => {
+    const t = clamp((x - e0) / Math.max(1e-6, e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
 
   let touched = false;
   outSdf.fill(INF);
   outLevel.fill(NaN);
+  const total = nx * nz;
+  const blendWSum = new Float32Array(total);
+  const blendYSum = new Float32Array(total);
+  const dryMinSd = new Float32Array(total).fill(INF);
+  const dryWSum = new Float32Array(total);
+  const dryYSum = new Float32Array(total);
+  const bestEff = new Float32Array(total).fill(INF);
 
   for (let ri = 0; ri < rivers.length; ri++) {
     const pts = rivers[ri].points;
@@ -151,7 +163,8 @@ export function evaluateRiverAnalyticSdf(
       const normZ = dx / segLen;
 
       const maxHalfW = Math.max(a.widthM * 0.5, b.widthM * 0.5, minHalfW);
-      const rBound = maxHalfW + pad;
+      const maxFadeR = Math.min(28, Math.max(8, maxHalfW * 0.45));
+      const rBound = maxHalfW + Math.max(pad, maxFadeR);
       const segMinX = Math.min(a.x, b.x) - rBound;
       const segMaxX = Math.max(a.x, b.x) + rBound;
       const segMinZ = Math.min(a.z, b.z) - rBound;
@@ -171,7 +184,8 @@ export function evaluateRiverAnalyticSdf(
         const row = iz * nx;
         for (let ix = ix0; ix <= ix1; ix++) {
           const wx = minX + ix * stepX;
-          const t = clamp(((wx - a.x) * dx + (wz - a.z) * dz) / segLenSq, 0, 1);
+          const rawT = ((wx - a.x) * dx + (wz - a.z) * dz) / segLenSq;
+          const t = clamp(rawT, 0, 1);
           const px = a.x + dx * t;
           const pz = a.z + dz * t;
           const ox = wx - px;
@@ -179,38 +193,99 @@ export function evaluateRiverAnalyticSdf(
           const dist = Math.hypot(ox, oz);
           const hw = Math.max(minHalfW, lerp(a.widthM, b.widthM, t) * 0.5);
           const sd = dist - hw;
-          if (sd > pad) continue;
+          const fadeR = Math.min(28, Math.max(8, hw * 0.45));
+          if (sd > Math.max(pad, fadeR)) continue;
 
           const idx = row + ix;
           const surfY = lerp(a.y, b.y, t);
 
+          // Exact silhouette SDF stays min(dist - hw) so junctions never pinch or gap
+          if (sd < outSdf[idx]) outSdf[idx] = sd;
           if (sd <= 0) touched = true;
 
-          // Keep exact sub-cell minimum signed distance across all river capsules
-          if (sd < outSdf[idx]) {
-            outSdf[idx] = sd;
-            if (Number.isNaN(outLevel[idx]) || sd < 0) {
-              outLevel[idx] = Number.isNaN(outLevel[idx]) ? surfY : Math.min(outLevel[idx], surfY);
-            } else {
-              outLevel[idx] = surfY;
+          // Smooth bank-fade & width-independent rational endcap decay so overlapping
+          // reaches at bends & confluences blend seamlessly with zero circular cliffs,
+          // while wide rivers stay tightly pinned to their local slope at slope breaks.
+          const beyond = rawT < 0 ? -rawT * segLen : rawT > 1 ? (rawT - 1) * segLen : 0;
+          const effDist = dist + beyond * 4.0;
+          const endcapW = 1 / Math.pow(1.0 + beyond * 0.35, 4);
+          const distW = 1 / Math.pow(1.0 + dist * 0.02, 2);
+          const invW = endcapW * distW;
+
+          if (sd <= fadeR) {
+            const sdFade = sd <= 0 ? 1.0 : 1.0 - smoothstep(0, fadeR, sd);
+            const w = sdFade * invW;
+            blendWSum[idx] += w;
+            blendYSum[idx] += w * surfY;
+          }
+
+          if (sd > 0 && sd <= pad) {
+            if (sd < dryMinSd[idx] - 8) {
+              dryMinSd[idx] = sd;
+              dryWSum[idx] = invW;
+              dryYSum[idx] = invW * surfY;
+            } else if (sd <= dryMinSd[idx] + 8) {
+              if (sd < dryMinSd[idx]) dryMinSd[idx] = sd;
+              dryWSum[idx] += invW;
+              dryYSum[idx] += invW * surfY;
             }
-            if (outDepth) outDepth[idx] = Math.max(outDepth[idx], lerp(a.depthM, b.depthM, t));
-            if (outSpeed) outSpeed[idx] = Math.max(outSpeed[idx], lerp(a.speed, b.speed, t));
-            if (outHalfWidth) outHalfWidth[idx] = Math.max(outHalfWidth[idx], hw);
+          }
+
+          if (sd <= pad && effDist < bestEff[idx]) {
+            bestEff[idx] = effDist;
+            if (outDepth) outDepth[idx] = lerp(a.depthM, b.depthM, t);
+            if (outSpeed) outSpeed[idx] = lerp(a.speed, b.speed, t);
+            if (outHalfWidth) outHalfWidth[idx] = hw;
             if (outBendBias) {
-              // Outer-bend thalweg bias: positive curvature bends left, so outside bank is right (-normal)
               const k = lerp(ka, kb, t);
               const signedSide = (ox * normX + oz * normZ) / Math.max(1, hw);
               outBendBias[idx] = clamp(-k * hw * 2.8 * signedSide, -0.45, 0.55);
             }
-          } else if (sd <= 0 && !Number.isNaN(outLevel[idx]) && surfY < outLevel[idx]) {
-            // Smoothly pull confluence level down to the lower meeting river
-            outLevel[idx] = surfY;
           }
         }
       }
     }
   }
+
+  for (let i = 0; i < total; i++) {
+    if (blendWSum[i] > 0) {
+      outLevel[i] = blendYSum[i] / blendWSum[i];
+    } else if (outSdf[i] <= pad && dryWSum[i] > 0) {
+      outLevel[i] = dryYSum[i] / dryWSum[i];
+    }
+  }
+
+  // Smooth connected wet surface cells (eliminates any crease at bends/confluences
+  // while never bridging across dry land between separate rivers).
+  if (touched && smoothPasses > 0) {
+    const smoothLim = Math.max(4.0, spacing * 1.1);
+    const buf = new Float32Array(total);
+    for (let pass = 0; pass < smoothPasses; pass++) {
+      buf.set(outLevel);
+      for (let iz = 1; iz < nz - 1; iz++) {
+        const row = iz * nx;
+        for (let ix = 1; ix < nx - 1; ix++) {
+          const i = row + ix;
+          if (outSdf[i] > smoothLim) continue;
+          const cur = outLevel[i];
+          if (Number.isNaN(cur)) continue;
+          let sum = 0;
+          let cnt = 0;
+          const nL = i - 1;
+          const nR = i + 1;
+          const nU = i - nx;
+          const nD = i + nx;
+          if (outSdf[nL] <= smoothLim && !Number.isNaN(outLevel[nL])) { sum += outLevel[nL]; cnt++; }
+          if (outSdf[nR] <= smoothLim && !Number.isNaN(outLevel[nR])) { sum += outLevel[nR]; cnt++; }
+          if (outSdf[nU] <= smoothLim && !Number.isNaN(outLevel[nU])) { sum += outLevel[nU]; cnt++; }
+          if (outSdf[nD] <= smoothLim && !Number.isNaN(outLevel[nD])) { sum += outLevel[nD]; cnt++; }
+          if (cnt > 0) buf[i] = (cur + sum) / (cnt + 1);
+        }
+      }
+      outLevel.set(buf);
+    }
+  }
+
   return touched;
 }
 

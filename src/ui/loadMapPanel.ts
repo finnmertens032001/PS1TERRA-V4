@@ -1,21 +1,28 @@
 /**
  * Load Map overlay panel backed by IndexedDB (mapStore.ts).
  * Lists saved maps with name & date; supports load, delete, export (.psxmap), and import.
+ * Old saved maps (version < MAP_DATA_VERSION) automatically regenerate from coordinates,
+ * sliders, and water edits before launching.
  */
 
+import { downloadSquareArea } from '../data/areaLoader';
 import {
   deleteMapFromDb,
   importMapFile,
   listSavedMaps,
   loadMapFromDb,
+  saveMapToDb,
   triggerMapDownload,
 } from '../storage/mapStore';
-import type { GeneratedMapData, SavedMapMeta } from '../terrain/mapTypes';
+import { MAP_DATA_VERSION, type GeneratedMapData, type SavedMapMeta } from '../terrain/mapTypes';
+import type { MapWorkerRequest, MapWorkerResponse } from '../terrain/mapWorker';
 
 export interface LoadMapPanelCallbacks {
   onLoadMap: (data: GeneratedMapData, meta: SavedMapMeta) => void;
   onBack: () => void;
 }
+
+const DEFAULT_REGEN_ZOOM = 13;
 
 export class LoadMapPanel {
   private readonly el: HTMLElement;
@@ -23,10 +30,13 @@ export class LoadMapPanel {
   private readonly statusEl: HTMLElement;
   private readonly fileInput: HTMLInputElement;
   private readonly cb: LoadMapPanelCallbacks;
+  private readonly zoom: number;
   private confirmDeleteId: string | null = null;
+  private busy = false;
 
-  constructor(parent: HTMLElement, cb: LoadMapPanelCallbacks) {
+  constructor(parent: HTMLElement, cb: LoadMapPanelCallbacks, zoom = DEFAULT_REGEN_ZOOM) {
     this.cb = cb;
+    this.zoom = zoom;
 
     this.el = document.createElement('div');
     this.el.className = 'hidden pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-[#0d0c0a]/95 p-4 text-[12px] text-[#dcd4c0]';
@@ -83,7 +93,9 @@ export class LoadMapPanel {
     backBtn.type = 'button';
     backBtn.textContent = 'Back';
     backBtn.className = 'cursor-pointer border border-[#7c6138] bg-[#2a2114] px-5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-[#e8be78] hover:bg-[#3a2d1b]';
-    backBtn.addEventListener('click', () => cb.onBack());
+    backBtn.addEventListener('click', () => {
+      if (!this.busy) cb.onBack();
+    });
 
     footer.append(this.statusEl, backBtn);
     card.appendChild(footer);
@@ -92,13 +104,98 @@ export class LoadMapPanel {
     parent.appendChild(this.el);
   }
 
+  private async regenerateOutdatedMap(
+    oldData: GeneratedMapData,
+    onStatus: (msg: string) => void,
+  ): Promise<GeneratedMapData> {
+    const p = oldData.params;
+    const downloaded = await downloadSquareArea(
+      p.lat,
+      p.lon,
+      p.mapSizeKm,
+      this.zoom,
+      (_frac, stage) => onStatus(stage),
+    );
+    if (downloaded.usedFallbackDem && downloaded.demTiles.length === 0) {
+      throw new Error('Could not download elevation data to regenerate this saved map.');
+    }
+
+    const worker = new Worker(new URL('../terrain/mapWorker.ts', import.meta.url), { type: 'module' });
+    let reqId = 1;
+
+    const callWorker = <T extends MapWorkerResponse>(
+      msg: MapWorkerRequest,
+      transfers: Transferable[],
+      matchType: T['type'],
+    ): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const onMsg = (ev: MessageEvent<MapWorkerResponse>) => {
+          const m = ev.data;
+          if (m.id !== msg.id) return;
+          if (m.type === 'progress') {
+            onStatus(m.stage);
+          } else if (m.type === 'error') {
+            worker.removeEventListener('message', onMsg);
+            reject(new Error(m.error));
+          } else if (m.type === matchType) {
+            worker.removeEventListener('message', onMsg);
+            resolve(m as T);
+          }
+        };
+        worker.addEventListener('message', onMsg);
+        worker.postMessage(msg, transfers);
+      });
+
+    try {
+      const initTransfers: Transferable[] = [];
+      for (const e of downloaded.demTiles) initTransfers.push(e.tile.heights.buffer);
+      for (const e of downloaded.coarseDemTiles) initTransfers.push(e.tile.heights.buffer);
+      for (const e of downloaded.imageryTiles) initTransfers.push(e.image.data.buffer);
+
+      await callWorker<Extract<MapWorkerResponse, { type: 'preview' }>>(
+        {
+          id: reqId++,
+          type: 'initArea',
+          zoom: downloaded.zoom,
+          coarseZoom: downloaded.coarseZoom,
+          coarseSpanM: downloaded.coarseSpanM,
+          params: p,
+          demTiles: downloaded.demTiles,
+          coarseDemTiles: downloaded.coarseDemTiles,
+          imageryTiles: downloaded.imageryTiles,
+        },
+        initTransfers,
+        'preview',
+      );
+
+      const fullResp = await callWorker<Extract<MapWorkerResponse, { type: 'full' }>>(
+        {
+          id: reqId++,
+          type: 'materializeFull',
+          sliders: p,
+          waterEdits: oldData.waterEdits ?? [],
+          riverOverrides: oldData.riverOverrides ?? {},
+        },
+        [],
+        'full',
+      );
+
+      return fullResp.data;
+    } finally {
+      worker.terminate();
+    }
+  }
+
   private async handleImport(file: File): Promise<void> {
     this.statusEl.className = 'text-[11px] text-[#c7bfa8]';
     this.statusEl.textContent = `Importing ${file.name}...`;
     try {
       const meta = await importMapFile(file);
+      const outdated = (meta.version ?? 3) < MAP_DATA_VERSION;
       this.statusEl.className = 'text-[11px] text-[#9ec47c]';
-      this.statusEl.textContent = `Imported "${meta.name}".`;
+      this.statusEl.textContent = outdated
+        ? `Imported "${meta.name}" (old format — will regenerate on load).`
+        : `Imported "${meta.name}".`;
       await this.refresh();
     } catch (err) {
       this.statusEl.className = 'text-[11px] text-[#d97862]';
@@ -132,7 +229,8 @@ export class LoadMapPanel {
       info.className = 'flex min-w-0 flex-col gap-0.5';
       const nameEl = document.createElement('div');
       nameEl.className = 'truncate font-bold text-[#f2cf8e]';
-      nameEl.textContent = meta.name;
+      const outdated = (meta.version ?? 3) < MAP_DATA_VERSION;
+      nameEl.textContent = outdated ? `${meta.name} (v${meta.version ?? 3} → regenerate)` : meta.name;
 
       const dateStr = new Date(meta.createdAt).toLocaleString();
       const subEl = document.createElement('div');
@@ -145,19 +243,40 @@ export class LoadMapPanel {
 
       const loadBtn = document.createElement('button');
       loadBtn.type = 'button';
-      loadBtn.textContent = 'Load';
+      loadBtn.textContent = outdated ? 'Regenerate & Load' : 'Load';
       loadBtn.className = 'cursor-pointer border border-[#7c6138] bg-[#2a2114] px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-[#e8be78] hover:bg-[#3a2d1b]';
       loadBtn.addEventListener('click', () => {
+        if (this.busy) return;
         void (async () => {
-          this.statusEl.className = 'text-[11px] text-[#c7bfa8]';
-          this.statusEl.textContent = `Opening "${meta.name}"...`;
-          const loaded = await loadMapFromDb(meta.id);
-          if (!loaded) {
+          this.busy = true;
+          try {
+            this.statusEl.className = 'text-[11px] text-[#c7bfa8]';
+            this.statusEl.textContent = `Opening "${meta.name}"...`;
+            const loaded = await loadMapFromDb(meta.id);
+            if (!loaded) {
+              this.statusEl.className = 'text-[11px] text-[#d97862]';
+              this.statusEl.textContent = 'Failed to load map data from IndexedDB.';
+              return;
+            }
+            if (loaded.needsRegenerate) {
+              this.statusEl.textContent = `Upgrading "${meta.name}" to v${MAP_DATA_VERSION}...`;
+              const regen = await this.regenerateOutdatedMap(loaded.data, (msg) => {
+                this.statusEl.textContent = `Upgrading "${meta.name}": ${msg}`;
+              });
+              const updatedMeta = await saveMapToDb(loaded.meta.name, regen, loaded.meta.id, MAP_DATA_VERSION);
+              this.statusEl.className = 'text-[11px] text-[#9ec47c]';
+              this.statusEl.textContent = `Upgraded "${meta.name}" to v${MAP_DATA_VERSION}.`;
+              this.cb.onLoadMap(regen, updatedMeta);
+              return;
+            }
+            this.cb.onLoadMap(loaded.data, loaded.meta);
+          } catch (err) {
             this.statusEl.className = 'text-[11px] text-[#d97862]';
-            this.statusEl.textContent = 'Failed to load map data from IndexedDB.';
-            return;
+            this.statusEl.textContent =
+              err instanceof Error ? `Regeneration failed: ${err.message}` : 'Failed to regenerate old saved map.';
+          } finally {
+            this.busy = false;
           }
-          this.cb.onLoadMap(loaded.data, loaded.meta);
         })();
       });
 
@@ -166,6 +285,7 @@ export class LoadMapPanel {
       exportBtn.textContent = 'Export';
       exportBtn.className = 'cursor-pointer border border-[#544d3e] bg-[#221f19] px-2.5 py-1 text-[10px] uppercase tracking-wider text-[#d8d0be] hover:bg-[#312c22]';
       exportBtn.addEventListener('click', () => {
+        if (this.busy) return;
         void (async () => {
           this.statusEl.className = 'text-[11px] text-[#c7bfa8]';
           this.statusEl.textContent = `Exporting "${meta.name}"...`;
@@ -189,6 +309,7 @@ export class LoadMapPanel {
         ? 'cursor-pointer border border-[#d97862] bg-[#4a1e16] px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-[#ffb8a6]'
         : 'cursor-pointer border border-[#5c3e36] bg-[#261a17] px-2.5 py-1 text-[10px] uppercase tracking-wider text-[#d99b8d] hover:bg-[#36231e]';
       delBtn.addEventListener('click', () => {
+        if (this.busy) return;
         if (this.confirmDeleteId !== meta.id) {
           this.confirmDeleteId = meta.id;
           void this.refresh();

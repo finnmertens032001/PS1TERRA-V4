@@ -200,6 +200,10 @@ const tuning = new TuningPanel(hudRoot, CONFIG, tuningState, {
     sharedUniforms.uForestMidRadiusM.value = CONFIG.FOREST_MID_RADIUS_M;
     if (!playingGenerated) world.applyForestConfig();
   },
+  onToggleWaterValidate: (show) => {
+    if (!playingGenerated || !heightfieldWorld.loadedMap) return null;
+    return heightfieldWorld.setViolationMarkersVisible(show).counts;
+  },
   onTimeJump: (h) => world.clock.setTime(h),
   onCloudCoverage: (cov) => world.weather.setCoverageOverride(cov),
   getTimeHour: () => world.clock.getState().hour,
@@ -273,16 +277,20 @@ const optionsPanel = new OptionsPanel(document.body, userOptions, {
   },
 });
 
-const loadMapPanel = new LoadMapPanel(document.body, {
-  onLoadMap: (data) => {
-    loadMapPanel.hide();
-    startGeneratedMap(data);
+const loadMapPanel = new LoadMapPanel(
+  document.body,
+  {
+    onLoadMap: (data) => {
+      loadMapPanel.hide();
+      startGeneratedMap(data);
+    },
+    onBack: () => {
+      loadMapPanel.hide();
+      if (appScreen === 'menu') mainMenu.show();
+    },
   },
-  onBack: () => {
-    loadMapPanel.hide();
-    if (appScreen === 'menu') mainMenu.show();
-  },
-});
+  CONFIG.CHUNK_ZOOM,
+);
 
 const mapGenerator = new MapGeneratorScreen(
   document.body,
@@ -342,6 +350,7 @@ function startGeneratedMap(data: GeneratedMapData): void {
 
   const forestField = heightfieldWorld.loadMap(data, CONFIG);
   heightfieldWorld.setVisible(true);
+  tuning.setWaterViolationCounts(heightfieldWorld.validateCurrentWater().counts);
   world.setWaterSampleProvider(() => heightfieldWorld.getWaterSamples());
   world.vegetation.setWaterExclusion((wx, wz) => heightfieldWorld.getWaterSignedDistance(wx, wz), 5);
   world.vegetation.setChunkField('hf', -data.halfM, -data.halfM, data.sizeM, forestField);

@@ -64,6 +64,7 @@ export const COARSE_DEM_ZOOM = 10;
 export const ANALYSIS_GRID_SIZE = 192;
 export const MAX_MAP_SIZE_KM = 7;
 export const MIN_MAP_SIZE_KM = 1;
+export const MAP_DATA_VERSION = 5;
 
 export type RiverClass = 'stream' | 'river' | 'main';
 
@@ -178,6 +179,7 @@ export interface UserEditMeta {
   swappedEnds?: boolean;
   cutsRidge?: boolean;
   ridgeCutM?: number;
+  maxCutM?: number;
   overflowPoint?: Vec2;
   waterLevelM?: number;
   floodedCells?: number;
@@ -248,6 +250,7 @@ export interface WaterTile {
 
 /** Full editable 4m heightfield map payload used by both preview and gameplay. */
 export interface GeneratedMapData {
+  version?: number;
   params: MapGenerationParams;
   sizeM: number;
   halfM: number;
@@ -279,6 +282,7 @@ export interface GeneratedMapData {
 }
 
 export interface SavedMapMeta {
+  version?: number;
   id: string;
   name: string;
   createdAt: number;

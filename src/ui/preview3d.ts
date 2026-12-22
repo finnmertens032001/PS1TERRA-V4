@@ -284,14 +284,15 @@ export class Preview3D {
 
     this.lastPreviewData = preview;
     if (preview.waterSdf && preview.waterSdfLevel) {
+      const previewCellM = preview.sizeM / Math.max(1, preview.gridSize - 1);
       const built = buildWaterMeshFromSdf(
         preview.waterSdf,
         preview.waterSdfLevel,
         preview.gridSize,
         preview.sizeM,
-        1.25,
+        0,
         0.02,
-        0.4,
+        Math.max(0.8, previewCellM * 0.65),
       );
       if (built) {
         this.riverMesh = new THREE.Mesh(built.geometry, this.riverMat);
@@ -299,7 +300,7 @@ export class Preview3D {
       }
       if (this.waterMesh) this.waterMesh.visible = false;
     } else {
-      const builtLakes = buildLakesGeometry(preview.lakes ?? [], preview.sizeM, 0.9);
+      const builtLakes = buildLakesGeometry(preview.lakes ?? [], preview.sizeM, 0);
       if (builtLakes) {
         this.lakeMesh = new THREE.Mesh(builtLakes.geometry, this.seaMat);
         this.scene.add(this.lakeMesh);

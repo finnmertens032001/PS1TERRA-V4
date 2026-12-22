@@ -17,8 +17,10 @@ import {
 export const WATER_TILE_CELL_SIZE_M = 4;
 export const WATER_TILE_CELLS = 64; // 256 m x 256 m tiles at 4 m resolution
 export const MIN_VISIBLE_RIVER_WIDTH_M = 8;
+/** Small horizontal tuck pushing water mesh edges slightly into sloping banks so zero gaps appear. */
+export const WATER_EDGE_TUCK_M = 2.4;
 
-const TILE_EDT_PAD = 6; // 24 m border around each wet tile for accurate lake/sea EDT at edges
+const TILE_EDT_PAD = 10; // 40 m border around each wet tile for seamless EDT & Jacobi smoothing at edges
 
 interface SegBounds {
   ri: number;
@@ -81,7 +83,7 @@ export function buildSparseWaterTiles(
 
   // Precompute segment bounds for fast tile culling
   const minHalfW = Math.max(0.5, minWidthM * 0.5);
-  const padM = Math.max(cellSizeM * 3, 18);
+  const padM = Math.max(cellSizeM * TILE_EDT_PAD, 40);
   const segList: SegBounds[] = [];
   for (let ri = 0; ri < rivers.length; ri++) {
     const pts = rivers[ri].points;
@@ -211,36 +213,53 @@ export function buildSparseWaterTiles(
   const scratchDistL = new Float32Array(padTotal);
   const scratchRiverSdf = new Float32Array(total);
   const scratchRiverLv = new Float32Array(total);
+  const scratchPadRiverSdf = new Float32Array(padTotal);
+  const scratchPadRiverLv = new Float32Array(padTotal);
 
   for (const key of candidateKeys) {
     const tx = key % tilesPerSide;
     const tz = (key / tilesPerSide) | 0;
     const minX = -halfM + tx * tileSizeM;
     const minZ = -halfM + tz * tileSizeM;
+    const padMinX = minX - TILE_EDT_PAD * cellSizeM;
+    const padMinZ = minZ - TILE_EDT_PAD * cellSizeM;
+    const padSpanM = (padGrid - 1) * cellSizeM;
 
-    // 1. Direct exact analytic capsule SDF for rivers overlapping this tile
+    // 1. Direct exact analytic capsule SDF for rivers overlapping this tile (evaluated on padded grid
+    // so wet-cell Jacobi smoothing matches seamlessly across adjacent water tile boundaries!)
     const riverIds = tileRivers.get(key);
     let hasRiverWater = false;
     if (riverIds && riverIds.size > 0) {
       const subset: MapRiverPath[] = [];
       for (const ri of riverIds) subset.push(rivers[ri]);
-      hasRiverWater = evaluateRiverAnalyticSdf(
+      evaluateRiverAnalyticSdf(
         subset,
-        minX,
-        minZ,
-        tileSizeM,
-        tileSizeM,
-        gridSize,
-        gridSize,
+        padMinX,
+        padMinZ,
+        padSpanM,
+        padSpanM,
+        padGrid,
+        padGrid,
         minWidthM,
-        scratchRiverSdf,
-        scratchRiverLv,
+        scratchPadRiverSdf,
+        scratchPadRiverLv,
         undefined,
         undefined,
         undefined,
         undefined,
         padM,
+        10,
       );
+      for (let iz = 0; iz < gridSize; iz++) {
+        const dstRow = iz * gridSize;
+        const srcRow = (iz + TILE_EDT_PAD) * padGrid + TILE_EDT_PAD;
+        for (let ix = 0; ix < gridSize; ix++) {
+          const sd = scratchPadRiverSdf[srcRow + ix];
+          scratchRiverSdf[dstRow + ix] = sd;
+          scratchRiverLv[dstRow + ix] = scratchPadRiverLv[srcRow + ix];
+          if (sd <= 0) hasRiverWater = true;
+        }
+      }
     } else {
       scratchRiverSdf.fill(WATER_SDF_INF);
       scratchRiverLv.fill(NaN);
@@ -257,8 +276,6 @@ export function buildSparseWaterTiles(
     if (checkMaskBodies) {
       scratchMask.fill(0);
       scratchLevel.fill(NaN);
-      const padMinX = minX - TILE_EDT_PAD * cellSizeM;
-      const padMinZ = minZ - TILE_EDT_PAD * cellSizeM;
 
       for (let iz = 0; iz < padGrid; iz++) {
         const wz = padMinZ + iz * cellSizeM;
@@ -332,7 +349,7 @@ export function buildSparseWaterTiles(
         }
         const d = Math.min(rd, ld);
         sdf[idx] = d;
-        if (d <= 0) anyWetInside = true;
+        if (d <= WATER_EDGE_TUCK_M) anyWetInside = true;
 
         if (ld < rd) {
           level[idx] = !Number.isNaN(lLv) ? lLv : scratchRiverLv[idx];
@@ -413,18 +430,71 @@ export function sampleWaterTilesWorld(
   const tz = Math.floor((wz + meta.halfM) / tileSizeM);
   if (tx < 0 || tz < 0 || tx >= meta.tilesPerSide || tz >= meta.tilesPerSide) return Infinity;
   const tile = tileMap.get(tz * meta.tilesPerSide + tx);
-  if (!tile) return Infinity;
-  const fx = clamp(((wx - tile.minX) / tile.sizeM) * (tile.gridSize - 1), 0, tile.gridSize - 1.0001);
-  const fz = clamp(((wz - tile.minZ) / tile.sizeM) * (tile.gridSize - 1), 0, tile.gridSize - 1.0001);
-  const x0 = Math.floor(fx);
-  const z0 = Math.floor(fz);
-  const u = fx - x0;
-  const v = fz - z0;
-  const r0 = z0 * tile.gridSize;
-  const r1 = r0 + tile.gridSize;
-  return lerp(
-    lerp(tile.sdf[r0 + x0], tile.sdf[r0 + x0 + 1], u),
-    lerp(tile.sdf[r1 + x0], tile.sdf[r1 + x0 + 1], u),
-    v,
-  );
+  if (tile) {
+    const fx = clamp(((wx - tile.minX) / tile.sizeM) * (tile.gridSize - 1), 0, tile.gridSize - 1.0001);
+    const fz = clamp(((wz - tile.minZ) / tile.sizeM) * (tile.gridSize - 1), 0, tile.gridSize - 1.0001);
+    const x0 = Math.floor(fx);
+    const z0 = Math.floor(fz);
+    const u = fx - x0;
+    const v = fz - z0;
+    const r0 = z0 * tile.gridSize;
+    const r1 = r0 + tile.gridSize;
+    return lerp(
+      lerp(tile.sdf[r0 + x0], tile.sdf[r0 + x0 + 1], u),
+      lerp(tile.sdf[r1 + x0], tile.sdf[r1 + x0 + 1], u),
+      v,
+    );
+  }
+  return Infinity;
+}
+
+/**
+ * Neighbor-aware signed-distance query against sparse 4 m water tiles.
+ * When a point sits in a dry tile close to a wet neighbor tile boundary, returns
+ * the distance to the nearest wet tile edge so vegetation canopies never overhang rivers.
+ */
+export function sampleWaterTilesWithMargin(
+  meta: WaterTileMeta,
+  tileMap: Map<number, WaterTile>,
+  wx: number,
+  wz: number,
+  marginM = 18,
+): number {
+  const direct = sampleWaterTilesWorld(meta, tileMap, wx, wz);
+  if (direct <= marginM) return direct;
+  const tileSizeM = meta.tileCells * meta.cellSizeM;
+  const tx = Math.floor((wx + meta.halfM) / tileSizeM);
+  const tz = Math.floor((wz + meta.halfM) / tileSizeM);
+  let best = direct;
+  for (let dz = -1; dz <= 1; dz++) {
+    const nz = tz + dz;
+    if (nz < 0 || nz >= meta.tilesPerSide) continue;
+    for (let dx = -1; dx <= 1; dx++) {
+      if (dx === 0 && dz === 0) continue;
+      const nx = tx + dx;
+      if (nx < 0 || nx >= meta.tilesPerSide) continue;
+      const tile = tileMap.get(nz * meta.tilesPerSide + nx);
+      if (!tile) continue;
+      const cx = clamp(wx, tile.minX, tile.minX + tile.sizeM);
+      const cz = clamp(wz, tile.minZ, tile.minZ + tile.sizeM);
+      const edgeGap = Math.hypot(wx - cx, wz - cz);
+      if (edgeGap > marginM) continue;
+      const fx = clamp(((cx - tile.minX) / tile.sizeM) * (tile.gridSize - 1), 0, tile.gridSize - 1.0001);
+      const fz = clamp(((cz - tile.minZ) / tile.sizeM) * (tile.gridSize - 1), 0, tile.gridSize - 1.0001);
+      const x0 = Math.floor(fx);
+      const z0 = Math.floor(fz);
+      const u = fx - x0;
+      const v = fz - z0;
+      const r0 = z0 * tile.gridSize;
+      const r1 = r0 + tile.gridSize;
+      const edgeSdf = lerp(
+        lerp(tile.sdf[r0 + x0], tile.sdf[r0 + x0 + 1], u),
+        lerp(tile.sdf[r1 + x0], tile.sdf[r1 + x0 + 1], u),
+        v,
+      );
+      const est = Math.max(0, edgeSdf) + edgeGap;
+      if (est < best) best = est;
+    }
+  }
+  return best;
 }

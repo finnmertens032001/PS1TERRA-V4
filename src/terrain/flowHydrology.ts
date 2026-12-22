@@ -42,17 +42,19 @@ import {
   defaultWidthForClass,
   depthFromWidth,
   measureRealRiverWidth,
+  sampleRiverProfile,
   smoothRiverPath,
   type ImageryWaterGrid,
 } from './riverGeometry';
 import {
-  applyLakesToGrid,
   computeFillLake,
   computePondLake,
   computeUserRiverPath,
+  markAndCarveLakeBeds,
+  shapeLakeBanks,
 } from './waterEdits';
 import { buildUnifiedWaterField } from './waterSdf';
-import { buildSparseWaterTiles, MIN_VISIBLE_RIVER_WIDTH_M } from './waterTiles';
+import { buildSparseWaterTiles, MIN_VISIBLE_RIVER_WIDTH_M, WATER_EDGE_TUCK_M } from './waterTiles';
 
 // 8-connected D8 neighbor offsets (index 0..7)
 const DX8 = new Int8Array([1, 1, 0, -1, -1, -1, 0, 1]);
@@ -391,7 +393,10 @@ export function extractRiverPaths(
     endKey: number;
     riverClass: RiverClass;
     detectedWidthM?: number;
+    rawPts: RiverPathPoint[];
     points: RiverPathPoint[];
+    rawCenterElev: Float32Array;
+    rerouted: boolean;
   }
 
   const reaches: RawReach[] = [];
@@ -467,7 +472,7 @@ export function extractRiverPaths(
     );
     const riverClass: RiverClass = override?.riverClass ?? autoClass;
 
-    // Assign natural downstream-widening class widths & slowly growing depths
+    // Assign natural downstream-widening class widths & depth = clamp(0.3*w^0.55, 0.5, 20)*slider
     for (let i = 0; i < nodes.length; i++) {
       const idx = nodes[i];
       const accumFrac = clamp(
@@ -479,7 +484,6 @@ export function extractRiverPaths(
       if (override?.widthM !== undefined) {
         widthM = clamp(override.widthM, 2, 2000);
       } else if (sliders.matchRealWidth && detectedWidthM !== undefined && detectedWidthM > 0) {
-        // Taper gently along reach around measured real width
         const taper = lerp(0.88, 1.08, i / Math.max(1, nodes.length - 1));
         widthM = clamp(detectedWidthM * taper * clamp(sliders.riverWidth, 0.15, 4.0), 2, 2000);
       } else {
@@ -487,11 +491,11 @@ export function extractRiverPaths(
       }
       const depthM =
         override?.depthM !== undefined
-          ? clamp(override.depthM, 0.25, 28)
+          ? clamp(override.depthM, 0.25, 40)
           : depthFromWidth(widthM, riverClass, sliders.riverDepth);
       rawPts[i].widthM = widthM;
       rawPts[i].depthM = depthM;
-      rawPts[i].y = sampleScaledElev(rawPts[i].x, rawPts[i].z) - Math.min(depthM * 0.28, 1.2);
+      rawPts[i].y = sampleScaledElev(rawPts[i].x, rawPts[i].z) - 0.4;
     }
 
     reaches.push({
@@ -501,16 +505,19 @@ export function extractRiverPaths(
       endKey: nodes[nodes.length - 1],
       riverClass,
       detectedWidthM,
+      rawPts: rawPts.map((p) => ({ ...p })),
       points: rawPts,
+      rawCenterElev: new Float32Array(rawPts.length),
+      rerouted: false,
     });
   }
 
-  // Smooth reaches: gentle flat meandering -> spline resampling -> loop pruning -> min 2.5x bend radius!
-  for (const r of reaches) {
-    let pts = r.points;
+  // STEP 1: Finalize all XZ paths first (valley-guarded meandering -> spline -> bend radius).
+  // Reject any lateral displacement that pushes a river up a valley side or across a ridge.
+  const finalizeReachPath = (r: RawReach, allowMeander: boolean): void => {
+    let pts = r.rawPts.map((p) => ({ ...p }));
 
-    // Add gentle meandering on flat ground before final spline & bend-radius pass
-    if (sliders.meandering > 0.01 && pts.length >= 4) {
+    if (allowMeander && sliders.meandering > 0.01 && pts.length >= 4) {
       let totalLen = 0;
       const cumLen = new Float32Array(pts.length);
       for (let i = 1; i < pts.length; i++) {
@@ -528,6 +535,7 @@ export function extractRiverPaths(
         const nx = -dz / len;
         const nz = dx / len;
         const p = pts[i];
+        const origH = sampleScaledElev(p.x, p.z);
         const t = totalLen > 0 ? cumLen[i] / totalLen : 0;
         const endFade = Math.sin(t * Math.PI); // 0 at both endpoints/junctions
         const flatFade = smoothstep(0.14, 0.012, p.slope);
@@ -537,65 +545,188 @@ export function extractRiverPaths(
         const noise = (fbm2D(p.x * 0.0022, p.z * 0.0022, 2, 709) - 0.5) * 2;
         const amp = Math.min(260, p.widthM * 1.45 * sliders.meandering) * flatFade * endFade * edgeFade;
         const offset = (wave * 0.72 + noise * 0.28) * amp;
-        displaced[i].x += nx * offset;
-        displaced[i].z += nz * offset;
-        const sampledY = sampleScaledElev(displaced[i].x, displaced[i].z) - Math.min(p.depthM * 0.28, 1.2);
-        displaced[i].y = Math.min(p.y + 0.5, sampledY);
+        const maxRise = Math.max(1.0, p.depthM * 0.55);
+
+        // Shrink offset if it climbs a valley side or crosses a ridge
+        for (const scale of [1.0, 0.65, 0.35, 0.0]) {
+          if (scale === 0) break;
+          const cx = p.x + nx * offset * scale;
+          const cz = p.z + nz * offset * scale;
+          const candH = sampleScaledElev(cx, cz);
+          const midH1 = sampleScaledElev((prev.x + cx) * 0.5, (prev.z + cz) * 0.5);
+          const midH2 = sampleScaledElev((next.x + cx) * 0.5, (next.z + cz) * 0.5);
+          const refPrev = Math.max(origH, sampleScaledElev(prev.x, prev.z));
+          const refNext = Math.max(origH, sampleScaledElev(next.x, next.z));
+          if (candH <= origH + maxRise && midH1 <= refPrev + maxRise * 1.2 && midH2 <= refNext + maxRise * 1.2) {
+            displaced[i].x = cx;
+            displaced[i].z = cz;
+            break;
+          }
+        }
       }
       pts = displaced;
     }
 
-    // Spline resample, remove tiny loops/zigzags, enforce minimum bend radius >= 2.5x width, compute curvature
-    r.points = smoothRiverPath(pts, 2.5);
-  }
+    const smoothedXz = smoothRiverPath(pts, allowMeander ? 2.5 : 1.5, sampleScaledElev);
 
-  // Enforce strictly downhill water surfaces across every reach AND at every tributary junction.
-  // First build node water-surface map (min across all touches) sorted upstream->downstream.
-  const reachOrder = [...reaches].sort((a, b) => b.points[0].y - a.points[0].y);
-  const nodeWaterY = new Map<number, number>();
+    // STEP 2: Sample terrain along the finalized XZ path at center and both banks every <= 8 m.
+    // Water level = lowest of these minus 0.4 m. Rapid subdivision avoids flat shelves on steep drops.
+    const profiled = sampleRiverProfile(
+      smoothedXz,
+      sampleScaledElev,
+      MIN_VISIBLE_RIVER_WIDTH_M,
+      halfInner,
+      8,
+    );
+    r.points = profiled.points;
+    r.rawCenterElev = profiled.rawCenterElev;
+  };
 
-  for (let pass = 0; pass < 2; pass++) {
-    for (const r of reachOrder) {
-      const pts = r.points;
-      const startCap = nodeWaterY.get(r.startKey);
-      if (startCap !== undefined) pts[0].y = Math.min(pts[0].y, startCap);
+  for (const r of reaches) finalizeReachPath(r, true);
 
-      for (let i = 1; i < pts.length; i++) {
-        const segLen = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].z - pts[i - 1].z);
-        const minDrop = Math.max(0.002, segLen * 0.0012);
-        if (pts[i].y > pts[i - 1].y - minDrop) {
-          pts[i].y = pts[i - 1].y - minDrop;
+  // STEP 3: Enforce strictly non-increasing downstream levels across the entire network
+  // (including confluences) using fixed-point convergence. No forced trenching on flat plains.
+  const enforceNetworkNonIncreasing = (): void => {
+    const nodeWaterY = new Map<number, number>();
+    const maxIters = Math.max(6, reaches.length + 4);
+    for (let iter = 0; iter < maxIters; iter++) {
+      let changed = false;
+      for (const r of reaches) {
+        const pts = r.points;
+        if (pts.length === 0) continue;
+
+        const startCap = nodeWaterY.get(r.startKey);
+        if (startCap !== undefined && pts[0].y > startCap + 1e-4) {
+          pts[0].y = startCap;
+          changed = true;
+        }
+        for (let i = 1; i < pts.length; i++) {
+          if (pts[i].y > pts[i - 1].y) {
+            pts[i].y = pts[i - 1].y;
+            changed = true;
+          }
+        }
+
+        const endIdx = pts.length - 1;
+        const curEnd = nodeWaterY.get(r.endKey);
+        if (curEnd === undefined || pts[endIdx].y < curEnd - 1e-4) {
+          nodeWaterY.set(r.endKey, pts[endIdx].y);
+          changed = true;
+        } else if (pts[endIdx].y > curEnd + 1e-4) {
+          pts[endIdx].y = curEnd;
+          changed = true;
+        }
+
+        const curStart = nodeWaterY.get(r.startKey);
+        if (curStart === undefined || pts[0].y < curStart - 1e-4) {
+          nodeWaterY.set(r.startKey, pts[0].y);
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+  };
+
+  enforceNetworkNonIncreasing();
+
+  // Pull tributary points that already lie inside a wider receiving river's channel
+  // down to the receiving river's local water level so the creek meets the water cleanly
+  // at the shoreline instead of floating above the main river as a wedge inside the confluence.
+  const clampTributariesToReceivingChannels = (): void => {
+    const reachesByNode = new Map<number, RawReach[]>();
+    for (const r of reaches) {
+      for (const key of [r.startKey, r.endKey]) {
+        let list = reachesByNode.get(key);
+        if (!list) {
+          list = [];
+          reachesByNode.set(key, list);
+        }
+        list.push(r);
+      }
+    }
+
+    for (const trib of reaches) {
+      if (trib.points.length < 2) continue;
+      const connected = reachesByNode.get(trib.endKey);
+      if (!connected) continue;
+      const tribEndW = trib.points[trib.points.length - 1].widthM;
+      const wideNeighbors = connected.filter((m) => {
+        if (m === trib || m.points.length < 2) return false;
+        const maxMW = m.points.reduce((acc, p) => Math.max(acc, p.widthM), 0);
+        return maxMW > tribEndW * 1.25;
+      });
+      if (wideNeighbors.length === 0) continue;
+
+      let changed = false;
+      for (let i = 0; i < trib.points.length; i++) {
+        const tp = trib.points[i];
+        let bestMainY: number | null = null;
+        let bestEff = Infinity;
+        for (const m of wideNeighbors) {
+          const mPts = m.points;
+          for (let si = 0; si < mPts.length - 1; si++) {
+            const a = mPts[si];
+            const b = mPts[si + 1];
+            const dx = b.x - a.x;
+            const dz = b.z - a.z;
+            const segLenSq = dx * dx + dz * dz;
+            if (segLenSq < 1e-4) continue;
+            const rawT = ((tp.x - a.x) * dx + (tp.z - a.z) * dz) / segLenSq;
+            const t = clamp(rawT, 0, 1);
+            const dist = Math.hypot(tp.x - (a.x + dx * t), tp.z - (a.z + dz * t));
+            const hw = lerp(a.widthM, b.widthM, t) * 0.5;
+            if (dist <= hw + 8.0) {
+              const segLen = Math.sqrt(segLenSq);
+              const beyond = rawT < 0 ? -rawT * segLen : rawT > 1 ? (rawT - 1) * segLen : 0;
+              const eff = dist + beyond * 4.0;
+              if (eff < bestEff) {
+                bestEff = eff;
+                bestMainY = lerp(a.y, b.y, t);
+              }
+            }
+          }
+        }
+        if (bestMainY !== null && tp.y > bestMainY) {
+          tp.y = bestMainY;
+          changed = true;
         }
       }
 
-      const endIdx = pts.length - 1;
-      const existingEnd = nodeWaterY.get(r.endKey);
-      if (existingEnd === undefined || pts[endIdx].y < existingEnd) {
-        nodeWaterY.set(r.endKey, pts[endIdx].y);
-      } else {
-        pts[endIdx].y = existingEnd;
-      }
-
-      const existingStart = nodeWaterY.get(r.startKey);
-      if (existingStart === undefined || pts[0].y < existingStart) {
-        nodeWaterY.set(r.startKey, pts[0].y);
+      if (changed) {
+        for (let i = 1; i < trib.points.length; i++) {
+          if (trib.points[i].y > trib.points[i - 1].y) {
+            trib.points[i].y = trib.points[i - 1].y;
+          }
+        }
       }
     }
-  }
+  };
 
-  // Lock incoming tributary ends precisely to the shared junction water level
+  clampTributariesToReceivingChannels();
+
+  // STEP 5: If keeping water downhill requires a cut deeper than max(6 m, 2 * depth),
+  // reroute auto rivers along the un-meandered flow-direction path instead of digging a trench.
+  let anyRerouted = false;
   for (const r of reaches) {
-    const endY = nodeWaterY.get(r.endKey);
-    if (endY !== undefined) {
-      const pts = r.points;
-      pts[pts.length - 1].y = Math.min(pts[pts.length - 1].y, endY);
-      // Smoothly clamp back if junction dropped below penultimate point
-      for (let i = pts.length - 2; i >= 0; i--) {
-        if (pts[i].y < pts[i + 1].y) {
-          pts[i].y = pts[i + 1].y;
-        }
+    let worstCut = 0;
+    let worstLimit = 6;
+    for (let i = 0; i < r.points.length; i++) {
+      const cut = r.rawCenterElev[i] - r.points[i].y;
+      const limit = Math.max(6.0, r.points[i].depthM * 2.0);
+      if (cut > limit && cut - limit > worstCut - worstLimit) {
+        worstCut = cut;
+        worstLimit = limit;
       }
     }
+    if (worstCut > worstLimit && !r.rerouted) {
+      r.rerouted = true;
+      finalizeReachPath(r, false);
+      anyRerouted = true;
+    }
+  }
+  if (anyRerouted) {
+    enforceNetworkNonIncreasing();
+    clampTributariesToReceivingChannels();
   }
 
   return reaches.map((r) => ({
@@ -714,22 +845,94 @@ export function buildRiversAndCarve(
   }
   onProgress?.(0.32);
 
-  // 3. Stream-power channel + valley erosion pass
+  // 3. TWO-PASS CARVING & BANK SHAPING (Pass A: ALL water beds first; Pass B: dry banks ONLY)
   const erosion = clamp(sliders.erosionStrength, 0, 2.5);
   const beachMult = clamp(sliders.beachWidth, 0, 3.0);
-  const carveTargetY = new Float32Array(total).fill(Infinity);
+  const isWet = new Uint8Array(total);
+  const wetRiverId = new Int32Array(total).fill(-1);
+  const wetBestDist = new Float32Array(total).fill(Infinity);
+  const bedTargetY = new Float32Array(total).fill(Infinity);
   const riverSurfY = new Float32Array(total).fill(Infinity);
   const riverSpdAt = new Float32Array(total);
+
+  // Closest-river dry-bank tracking (prevents upstream/downstream segments fighting each other)
+  const dryRiverId = new Int32Array(total).fill(-1);
+  const dryBestShore = new Float32Array(total).fill(Infinity);
+  const dryBestSurfY = new Float32Array(total).fill(Infinity);
+  const dryBestHalfW = new Float32Array(total);
+  const dryBestFloorMult = new Float32Array(total).fill(1.0);
+  const dryBestApronMult = new Float32Array(total).fill(1.0);
+  const dryBestCoreY = new Float32Array(total).fill(-Infinity);
+  const dryAltCoreY = new Float32Array(total).fill(-Infinity);
+  const bankRaiseY = new Float32Array(total).fill(-Infinity);
   const bankDistBest = new Float32Array(total).fill(Infinity);
   const bankMaxWidth = new Float32Array(total);
   const bankRefSpeed = new Float32Array(total);
+  const drySmoothMask = new Uint8Array(total);
 
   // Enforce minimum visible width for carving & mesh: 8 m in final world, >= 1.5 cells in coarser preview
   const isCoarsePreview = spacingM > 6;
   const minVisibleWidthM = isCoarsePreview
     ? Math.max(MIN_VISIBLE_RIVER_WIDTH_M, spacingM * 1.5)
     : MIN_VISIBLE_RIVER_WIDTH_M;
+  const interiorShoreM = Math.max(spacingM * 0.95, 3.8);
+  const bankCoreM = Math.max(spacingM * 1.65, 6.0);
+  const bankEdgeClearM = 0.34;
 
+  // Network-wide non-increasing alignment for lake inlets/outlets & user rivers
+  const isInsideLake = (lake: ComputedLakeMesh, wx: number, wz: number): boolean => {
+    if (lake.type === 'fillLake' && lake.mask && lake.maskBounds) {
+      const mb = lake.maskBounds;
+      const mx = Math.round(((wx - mb.minX) / mb.sizeM) * (mb.gridSize - 1));
+      const mz = Math.round(((wz - mb.minZ) / mb.sizeM) * (mb.gridSize - 1));
+      return mx >= 0 && mz >= 0 && mx < mb.gridSize && mz < mb.gridSize && lake.mask[mz * mb.gridSize + mx] === 1;
+    }
+    if (lake.type === 'pond' && lake.outline.length >= 3) {
+      let inside = false;
+      const poly = lake.outline;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const a = poly[i];
+        const b = poly[j];
+        if ((a.z > wz) !== (b.z > wz) && wx < ((b.x - a.x) * (wz - a.z)) / (b.z - a.z + 1e-9) + a.x) {
+          inside = !inside;
+        }
+      }
+      return inside;
+    }
+    return false;
+  };
+
+  for (let pass = 0; pass < 2; pass++) {
+    for (const lake of lakes) {
+      for (const r of rivers) {
+        const pts = r.points;
+        if (pts.length === 0) continue;
+        // Inlet: river ends inside lake while starting outside -> lake cannot sit above its inlet
+        const endPt = pts[pts.length - 1];
+        const startPt = pts[0];
+        if (r.editId !== lake.editId && isInsideLake(lake, endPt.x, endPt.z) && !isInsideLake(lake, startPt.x, startPt.z)) {
+          if (endPt.y < lake.levelM) lake.levelM = endPt.y;
+        }
+        // Outlet: starts near overflow point -> start <= lake.levelM
+        if (
+          lake.overflowPoint &&
+          Math.hypot(startPt.x - lake.overflowPoint.x, startPt.z - lake.overflowPoint.z) <= spacingM * 6
+        ) {
+          startPt.y = Math.min(startPt.y, lake.levelM);
+          for (let i = 1; i < pts.length; i++) {
+            if (pts[i].y > pts[i - 1].y) pts[i].y = pts[i - 1].y;
+          }
+        }
+      }
+    }
+  }
+  for (const r of rivers) {
+    for (let i = 1; i < r.points.length; i++) {
+      if (r.points[i].y > r.points[i - 1].y) r.points[i].y = r.points[i - 1].y;
+    }
+  }
+
+  // ---- PASS A: Identify ALL wet cells & carve ALL river/lake/pond/sea beds FIRST ----
   for (let ri = 0; ri < rivers.length; ri++) {
     const r = rivers[ri];
     const pts = r.points;
@@ -747,17 +950,12 @@ export function buildRiversAndCarve(
       const maxW = Math.max(a.widthM, b.widthM, minVisibleWidthM);
       const avgSlope = (a.slope + b.slope) * 0.5;
       const slopeFactor = clamp(avgSlope / 0.16, 0, 1);
+      const rPad = maxW * 0.5 + spacingM * 0.5;
 
-      // Sweeping cliff-free valley floor + gentle slope apron scaling smoothly with river width
-      const floorMult = erosion > 0.01 ? lerp(1.38, 1.15, slopeFactor) : 1.08;
-      const slopeApronMult = erosion > 0.01 ? lerp(3.1, 1.65, slopeFactor) * (0.45 + erosion * 0.55) : 0.9;
-      const beachPad = Math.max(spacingM * 1.4, (7.0 + maxW * 0.24) * beachMult);
-      const influenceR = maxW * 0.5 * (floorMult + slopeApronMult) + beachPad;
-
-      const minX = Math.min(a.x, b.x) - influenceR;
-      const maxX = Math.max(a.x, b.x) + influenceR;
-      const minZ = Math.min(a.z, b.z) - influenceR;
-      const maxZ = Math.max(a.z, b.z) + influenceR;
+      const minX = Math.min(a.x, b.x) - rPad;
+      const maxX = Math.max(a.x, b.x) + rPad;
+      const minZ = Math.min(a.z, b.z) - rPad;
+      const maxZ = Math.max(a.z, b.z) + rPad;
       if (maxX < -half || minX > half || maxZ < -half || minZ > half) continue;
 
       const ix0 = Math.max(0, Math.floor(((minX + half) / sizeM) * (gridSize - 1)));
@@ -773,106 +971,222 @@ export function buildRiversAndCarve(
         const row = iz * gridSize;
         for (let ix = ix0; ix <= ix1; ix++) {
           const wx = -half + (ix / (gridSize - 1)) * sizeM;
-          const t = clamp(((wx - a.x) * dx + (wz - a.z) * dz) / segLenSq, 0, 1);
-          const px = a.x + dx * t;
-          const pz = a.z + dz * t;
-          const ox = wx - px;
-          const oz = wz - pz;
+          const rawT = ((wx - a.x) * dx + (wz - a.z) * dz) / segLenSq;
+          const t = clamp(rawT, 0, 1);
+          const ox = wx - (a.x + dx * t);
+          const oz = wz - (a.z + dz * t);
           const dist = Math.hypot(ox, oz);
 
           const w = Math.max(minVisibleWidthM, lerp(a.widthM, b.widthM, t));
           const halfW = w * 0.5;
+          if (dist > halfW) continue;
+
+          const beyond = rawT < 0 ? -rawT * segLen : rawT > 1 ? (rawT - 1) * segLen : 0;
+          const effDist = dist + beyond * 4.0;
+
+          const idx = row + ix;
           const d = lerp(a.depthM, b.depthM, t);
           const surfY = lerp(a.y, b.y, t);
           const spd = lerp(a.speed, b.speed, t);
-          const floorR = halfW * floorMult;
-          const outerR = floorR + Math.max(12, halfW * slopeApronMult);
-          const bPad = Math.max(spacingM * 1.2, (5.5 + halfW * 0.42) * beachMult);
-          if (dist > outerR + bPad) continue;
 
-          const idx = row + ix;
+          // Deepest in middle and on outside of bends; shallow near edges; real bed even with erosion=0
+          const u = dist / Math.max(1e-3, halfW);
+          const k = lerp(ka, kb, t);
+          const signedSide = (ox * nx + oz * nz) / Math.max(1e-3, halfW);
+          const bendBias = clamp(-k * halfW * 3.0 * signedSide, -0.35, 0.55);
+          const bedProfile = Math.pow(Math.max(0, 1 - u * u), lerp(0.82, 0.62, slopeFactor));
+          const rawDepth = d * bedProfile * clamp(1 + bendBias * (1 - u * 0.45), 0.55, 1.45);
+          const shoreInsetM = halfW - dist;
+          // Ensure every interior wet point sits >= 0.35 m below water (smooth taper at immediate shoreline)
+          const minBedDepth = shoreInsetM >= interiorShoreM ? 0.38 : lerp(0.18, 0.38, clamp(shoreInsetM / interiorShoreM, 0, 1));
+          const localDepth = Math.max(minBedDepth, rawDepth);
+          const targetY = surfY - localDepth;
 
-          if (dist < outerR) {
-            let targetY = heights[idx];
-            if (dist <= halfW) {
-              // Natural gentle slope from shoreline -> deeper center, biased deeper on OUTSIDE of bends
-              const u = dist / Math.max(1e-3, halfW);
-              const k = lerp(ka, kb, t);
-              const signedSide = (ox * nx + oz * nz) / Math.max(1e-3, halfW);
-              // Positive curvature turns left, so outside bank is right (-normal)
-              const bendBias = clamp(-k * halfW * 3.0 * signedSide, -0.4, 0.55);
-              const bedProfile = Math.pow(Math.max(0, 1 - u * u), lerp(0.85, 0.65, slopeFactor));
-              const localDepth = d * bedProfile * clamp(1 + bendBias * (1 - u * 0.45), 0.55, 1.45);
-              // Taper gently right at the bank so banks never drop as cliffs
-              targetY = surfY - Math.max(0.08 * (1 - u), localDepth);
-              if (surfY < riverSurfY[idx]) {
-                riverSurfY[idx] = surfY;
-                riverSpdAt[idx] = spd;
-              }
-            } else if (dist <= floorR) {
-              // Gentle flat valley floor / beach apron (no vertical wall when widened!)
-              const u = (dist - halfW) / Math.max(1e-3, floorR - halfW);
-              const apronRise = lerp(0.08, Math.min(2.2, 0.45 + halfW * 0.015), smoothstep(0, 1, u));
-              targetY = Math.min(heights[idx], surfY + apronRise);
-            } else {
-              // Sweeping S-curve valley wall blending smoothly into surrounding hills (zero cliffs)
-              const u = (dist - floorR) / Math.max(1e-3, outerR - floorR);
-              const apronTop = surfY + Math.min(2.2, 0.45 + halfW * 0.015);
-              const blend = smoothstep(0, 1, u);
-              const incise = lerp(apronTop, heights[idx], blend);
-              targetY = lerp(heights[idx], incise, clamp(0.55 + erosion * 0.45, 0.4, 1.0));
-            }
-            if (targetY < carveTargetY[idx]) carveTargetY[idx] = targetY;
-          }
-
-          // Track nearest shoreline distance for smooth river beaches & banks
-          if (dist >= halfW * 0.78 && dist <= halfW + bPad) {
-            const shoreDist = Math.max(0, dist - halfW);
-            if (shoreDist < bankDistBest[idx]) {
-              bankDistBest[idx] = shoreDist;
-              bankMaxWidth[idx] = bPad;
-              bankRefSpeed[idx] = spd;
-            }
+          const prevRid = wetRiverId[idx];
+          if (prevRid === -1) {
+            isWet[idx] = 1;
+            wetRiverId[idx] = ri;
+            wetBestDist[idx] = effDist;
+            bedTargetY[idx] = targetY;
+            riverSurfY[idx] = surfY;
+            riverSpdAt[idx] = spd;
+          } else if (effDist < wetBestDist[idx] - 1e-4) {
+            // Prefer non-endcap interior projections across both same-river bends and split confluence reaches
+            wetRiverId[idx] = ri;
+            wetBestDist[idx] = effDist;
+            bedTargetY[idx] = ri === prevRid ? targetY : Math.min(bedTargetY[idx], targetY);
+            riverSurfY[idx] = surfY;
+            riverSpdAt[idx] = spd;
+          } else if (ri !== prevRid && targetY < bedTargetY[idx] && beyond < 1.0) {
+            bedTargetY[idx] = targetY;
           }
         }
       }
     }
-    if (onProgress && (ri & 15) === 0) onProgress(0.32 + 0.42 * (ri / Math.max(1, rivers.length)));
+    if (onProgress && (ri & 15) === 0) onProgress(0.32 + 0.24 * (ri / Math.max(1, rivers.length)));
   }
 
-  // Apply carved heights & populate waterSurface / waterSpeed
-  outMin = Infinity;
-  outMax = -Infinity;
+  // Apply river bed carvings FIRST (always lowers bed below water, even with erosion=0)
   for (let i = 0; i < total; i++) {
-    const origH = heights[i];
-    if (carveTargetY[i] < origH) {
-      waterDepth[i] = origH - carveTargetY[i];
-      heights[i] = carveTargetY[i];
+    if (bedTargetY[i] < Infinity && bedTargetY[i] < heights[i]) {
+      waterDepth[i] = Math.max(waterDepth[i], heights[i] - bedTargetY[i]);
+      heights[i] = bedTargetY[i];
     }
-    const h = heights[i];
-    if (h < outMin) outMin = h;
-    if (h > outMax) outMax = h;
-
     if (riverSurfY[i] < Infinity) {
       waterSurface[i] = riverSurfY[i];
       waterSpeed[i] = riverSpdAt[i];
-    }
-    if (seaLevelY !== null && h <= seaLevelY) {
-      if (Number.isNaN(waterSurface[i]) || seaLevelY > waterSurface[i]) {
-        waterSurface[i] = seaLevelY;
-        waterSpeed[i] = 0.25; // calm sea/lake water
-      }
+      waterDepth[i] = Math.max(waterDepth[i], Math.max(0, riverSurfY[i] - heights[i]));
     }
   }
-  // 3b. Apply user fill-lakes & drawn ponds/lakes (rim leveling + natural bed deepening + bank feed)
+
+  // Mark & carve lake/pond beds (Pass A)
   if (lakes.length > 0) {
-    applyLakesToGrid(
+    markAndCarveLakeBeds(
       lakes,
       editsById,
       heights,
       waterDepth,
       waterSurface,
       waterSpeed,
+      isWet,
+      gridSize,
+      sizeM,
+      spacingM,
+    );
+  }
+
+  // Mark & carve sea level bed (Pass A)
+  if (seaLevelY !== null) {
+    for (let z = 0; z < gridSize; z++) {
+      const row = z * gridSize;
+      for (let x = 0; x < gridSize; x++) {
+        const idx = row + x;
+        if (heights[idx] <= seaLevelY) {
+          isWet[idx] = 1;
+          if (Number.isNaN(waterSurface[idx]) || seaLevelY > waterSurface[idx]) {
+            waterSurface[idx] = seaLevelY;
+            waterSpeed[idx] = 0.25;
+          }
+        }
+      }
+    }
+    // Ensure interior wet sea cells sit at least 0.35 m below seaLevelY
+    for (let z = 1; z < gridSize - 1; z++) {
+      const row = z * gridSize;
+      for (let x = 1; x < gridSize - 1; x++) {
+        const idx = row + x;
+        if (!isWet[idx] || waterSurface[idx] !== seaLevelY) continue;
+        const interior =
+          isWet[idx - 1] && isWet[idx + 1] && isWet[idx - gridSize] && isWet[idx + gridSize];
+        if (interior && heights[idx] > seaLevelY - 0.38) {
+          waterDepth[idx] = Math.max(waterDepth[idx], heights[idx] - (seaLevelY - 0.38));
+          heights[idx] = seaLevelY - 0.38;
+        }
+      }
+    }
+  }
+
+  onProgress?.(0.62);
+
+  // ---- PASS B: Closest-river bank & valley apron shaping for DRY cells ONLY ----
+  for (let ri = 0; ri < rivers.length; ri++) {
+    const r = rivers[ri];
+    const pts = r.points;
+    for (let si = 0; si < pts.length - 1; si++) {
+      const a = pts[si];
+      const b = pts[si + 1];
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const segLenSq = dx * dx + dz * dz;
+      if (segLenSq < 1e-4) continue;
+
+      const maxW = Math.max(a.widthM, b.widthM, minVisibleWidthM);
+      const avgSlope = (a.slope + b.slope) * 0.5;
+      const slopeFactor = clamp(avgSlope / 0.16, 0, 1);
+
+      const floorMult = erosion > 0.01 ? lerp(1.32, 1.12, slopeFactor) : 1.06;
+      const slopeApronMult = erosion > 0.01 ? lerp(2.6, 1.45, slopeFactor) * (0.45 + erosion * 0.55) : 0.9;
+      const beachPad = Math.max(spacingM * 1.4, (7.0 + maxW * 0.24) * beachMult);
+      const smoothPad = Math.max(24, Math.min(68, maxW * 0.45));
+      const influenceR = Math.max(maxW * 0.5 * (floorMult + slopeApronMult) + beachPad, maxW * 0.5 + smoothPad);
+
+      const minX = Math.min(a.x, b.x) - influenceR;
+      const maxX = Math.max(a.x, b.x) + influenceR;
+      const minZ = Math.min(a.z, b.z) - influenceR;
+      const maxZ = Math.max(a.z, b.z) + influenceR;
+      if (maxX < -half || minX > half || maxZ < -half || minZ > half) continue;
+
+      const ix0 = Math.max(0, Math.floor(((minX + half) / sizeM) * (gridSize - 1)));
+      const ix1 = Math.min(gridSize - 1, Math.ceil(((maxX + half) / sizeM) * (gridSize - 1)));
+      const iz0 = Math.max(0, Math.floor(((minZ + half) / sizeM) * (gridSize - 1)));
+      const iz1 = Math.min(gridSize - 1, Math.ceil(((maxZ + half) / sizeM) * (gridSize - 1)));
+
+      for (let iz = iz0; iz <= iz1; iz++) {
+        const wz = -half + (iz / (gridSize - 1)) * sizeM;
+        const row = iz * gridSize;
+        for (let ix = ix0; ix <= ix1; ix++) {
+          const idx = row + ix;
+          if (isWet[idx]) continue; // STRICT: never raise ground inside any river, lake, pond, or sea!
+          const wx = -half + (ix / (gridSize - 1)) * sizeM;
+          const t = clamp(((wx - a.x) * dx + (wz - a.z) * dz) / segLenSq, 0, 1);
+          const dist = Math.hypot(wx - (a.x + dx * t), wz - (a.z + dz * t));
+
+          const w = Math.max(minVisibleWidthM, lerp(a.widthM, b.widthM, t));
+          const halfW = w * 0.5;
+          const shoreDist = dist - halfW;
+          if (shoreDist <= 0) continue;
+
+          const surfY = lerp(a.y, b.y, t);
+          const spd = lerp(a.speed, b.speed, t);
+          const floorR = halfW * floorMult;
+          const outerR = floorR + Math.max(12, halfW * slopeApronMult);
+          const bPad = Math.max(spacingM * 1.2, (5.5 + halfW * 0.42) * beachMult);
+          const smoothBandM = Math.max(24, Math.min(68, halfW * 0.9));
+          if (dist > outerR + bPad && shoreDist > Math.max(bankCoreM, smoothBandM)) continue;
+
+          if (shoreDist <= smoothBandM) {
+            drySmoothMask[idx] = 1;
+          }
+
+          // Track nearest shoreline distance for smooth river beaches & banks
+          if (shoreDist <= bPad && shoreDist < bankDistBest[idx]) {
+            bankDistBest[idx] = shoreDist;
+            bankMaxWidth[idx] = bPad;
+            bankRefSpeed[idx] = spd;
+          }
+
+          const prevRid = dryRiverId[idx];
+          if (shoreDist < dryBestShore[idx] - 1e-4) {
+            // Preserve the old closest river's bank minimum if it came from a DIFFERENT river
+            // (so two close rivers at different heights both keep their tucked edges buried).
+            if (prevRid !== -1 && prevRid !== ri && dryBestCoreY[idx] > dryAltCoreY[idx]) {
+              dryAltCoreY[idx] = dryBestCoreY[idx];
+            }
+            dryRiverId[idx] = ri;
+            dryBestShore[idx] = shoreDist;
+            dryBestSurfY[idx] = surfY;
+            dryBestHalfW[idx] = halfW;
+            dryBestFloorMult[idx] = floorMult;
+            dryBestApronMult[idx] = slopeApronMult;
+            dryBestCoreY[idx] = shoreDist <= bankCoreM ? surfY + bankEdgeClearM : -Infinity;
+          } else if (ri !== prevRid && shoreDist <= bankCoreM) {
+            const reqY = surfY + bankEdgeClearM;
+            if (reqY > dryAltCoreY[idx]) dryAltCoreY[idx] = reqY;
+          }
+        }
+      }
+    }
+    if (onProgress && (ri & 15) === 0) onProgress(0.62 + 0.16 * (ri / Math.max(1, rivers.length)));
+  }
+
+  // Lake & pond dry banks (Pass B)
+  if (lakes.length > 0) {
+    shapeLakeBanks(
+      lakes,
+      editsById,
+      heights,
+      isWet,
+      bankRaiseY,
       bankDistBest,
       bankMaxWidth,
       bankRefSpeed,
@@ -880,14 +1194,103 @@ export function buildRiversAndCarve(
       sizeM,
       spacingM,
       beachMult,
+      drySmoothMask,
     );
-    outMin = Infinity;
-    outMax = -Infinity;
-    for (let i = 0; i < total; i++) {
-      const h = heights[i];
-      if (h < outMin) outMin = h;
-      if (h > outMax) outMax = h;
+  }
+
+  // Sea-level dry shoreline banks (guarantee edges tuck under terrain smoothly)
+  if (seaLevelY !== null) {
+    for (let z = 0; z < gridSize; z++) {
+      const row = z * gridSize;
+      for (let x = 0; x < gridSize; x++) {
+        const idx = row + x;
+        if (isWet[idx]) continue;
+        const adjSea =
+          (x > 0 && isWet[idx - 1] && waterSurface[idx - 1] === seaLevelY) ||
+          (x + 1 < gridSize && isWet[idx + 1] && waterSurface[idx + 1] === seaLevelY) ||
+          (z > 0 && isWet[idx - gridSize] && waterSurface[idx - gridSize] === seaLevelY) ||
+          (z + 1 < gridSize && isWet[idx + gridSize] && waterSurface[idx + gridSize] === seaLevelY);
+        if (adjSea && seaLevelY + bankEdgeClearM > bankRaiseY[idx]) {
+          bankRaiseY[idx] = seaLevelY + bankEdgeClearM;
+          drySmoothMask[idx] = 1;
+        }
+      }
     }
+  }
+
+  // Combine closest-river valley apron lowering & strict edge minimums on DRY cells ONLY
+  const minBankClamp = new Float32Array(total).fill(-Infinity);
+  for (let i = 0; i < total; i++) {
+    if (isWet[i]) continue;
+    let h = heights[i];
+
+    if (dryRiverId[i] !== -1) {
+      const hw = dryBestHalfW[i];
+      const sd = dryBestShore[i];
+      const surfY = dryBestSurfY[i];
+      const dist = sd + hw;
+      const floorR = hw * dryBestFloorMult[i];
+      const outerR = floorR + Math.max(12, hw * dryBestApronMult[i]);
+
+      // Gentle valley-wall lowering purely from the CLOSEST river reach (no upstream/downstream fighting,
+      // and never creating an artificial raised dyke/levee crest!).
+      if (dist < outerR) {
+        const apronTop = surfY + Math.min(1.6, bankEdgeClearM + hw * 0.012);
+        let targetLower = h;
+        if (dist <= floorR) {
+          const u = (dist - hw) / Math.max(1e-3, floorR - hw);
+          targetLower = Math.min(h, lerp(surfY + bankEdgeClearM, apronTop, smoothstep(0, 1, u)));
+        } else {
+          const u = (dist - floorR) / Math.max(1e-3, outerR - floorR);
+          const incise = lerp(apronTop, h, smoothstep(0, 1, u));
+          targetLower = lerp(h, incise, clamp(0.5 + erosion * 0.45, 0.35, 0.95));
+        }
+        if (targetLower < h) h = targetLower;
+      }
+    }
+
+    const reqMin = Math.max(bankRaiseY[i], dryBestCoreY[i], dryAltCoreY[i]);
+    if (reqMin > -Infinity) {
+      minBankClamp[i] = reqMin;
+      if (reqMin > h) h = reqMin;
+    }
+    heights[i] = h;
+  }
+
+  // 3-pass masked Laplacian smoothing on dry bank cells so slope breaks, bends, confluences,
+  // and raised low banks blend seamlessly into surrounding terrain (while staying >= minBankClamp!).
+  const smoothBuf = new Float32Array(total);
+  for (let pass = 0; pass < 3; pass++) {
+    smoothBuf.set(heights);
+    for (let z = 1; z < gridSize - 1; z++) {
+      const row = z * gridSize;
+      for (let x = 1; x < gridSize - 1; x++) {
+        const idx = row + x;
+        if (isWet[idx] || !drySmoothMask[idx]) continue;
+        let sum = heights[idx] * 1.5;
+        let wt = 1.5;
+        const nL = idx - 1;
+        const nR = idx + 1;
+        const nU = idx - gridSize;
+        const nD = idx + gridSize;
+        if (!isWet[nL]) { sum += heights[nL]; wt += 1; }
+        if (!isWet[nR]) { sum += heights[nR]; wt += 1; }
+        if (!isWet[nU]) { sum += heights[nU]; wt += 1; }
+        if (!isWet[nD]) { sum += heights[nD]; wt += 1; }
+        let nextH = sum / wt;
+        if (minBankClamp[idx] > nextH) nextH = minBankClamp[idx];
+        smoothBuf[idx] = nextH;
+      }
+    }
+    heights.set(smoothBuf);
+  }
+
+  outMin = Infinity;
+  outMax = -Infinity;
+  for (let i = 0; i < total; i++) {
+    const h = heights[i];
+    if (h < outMin) outMin = h;
+    if (h > outMax) outMax = h;
   }
   onProgress?.(0.8);
 
@@ -999,6 +1402,192 @@ export function buildRiversAndCarve(
     );
     waterTileMeta = sparse.meta;
     waterTiles = sparse.tiles;
+
+    // Reconcile bed & dry shoreline heights with the final smoothed 4 m water tiles
+    // so bends, confluences, and steep slope breaks NEVER expose shallow beds or floating edges.
+    if (waterTiles.length > 0 && Math.abs(sparse.meta.cellSizeM - spacingM) < 1e-3) {
+      const dryEdgeR = Math.max(bankCoreM, spacingM * 1.5, WATER_EDGE_TUCK_M + spacingM * 0.6);
+      const interiorCutM = 0.42;
+      const edgeTuckClearM = Math.max(bankEdgeClearM, 0.52);
+      const touchedDry = new Uint8Array(total);
+      const dryMinReq = new Float32Array(total).fill(-Infinity);
+      let anyDryTouched = false;
+      let anyChanged = false;
+
+      // Exact heightfield index lookup helper
+      const worldToIdx = (wx: number, wz: number): number => {
+        const hx = Math.round(((wx + half) / sizeM) * (gridSize - 1));
+        const hz = Math.round(((wz + half) / sizeM) * (gridSize - 1));
+        if (hx < 0 || hx >= gridSize || hz < 0 || hz >= gridSize) return -1;
+        return hz * gridSize + hx;
+      };
+
+      for (let ti = 0; ti < waterTiles.length; ti++) {
+        const tile = waterTiles[ti];
+        const tn = tile.gridSize;
+        const step = tile.sizeM / Math.max(1, tn - 1);
+        const wetInteriorSdf = -Math.max(step, 4.0);
+
+        for (let iz = 0; iz < tn; iz++) {
+          const wz = tile.minZ + iz * step;
+          const hz = Math.round(((wz + half) / sizeM) * (gridSize - 1));
+          if (hz < 0 || hz >= gridSize) continue;
+          const tRow = iz * tn;
+          const hRow = hz * gridSize;
+
+          for (let ix = 0; ix < tn; ix++) {
+            const i = tRow + ix;
+            const sd = tile.sdf[i];
+            if (sd > dryEdgeR) continue;
+            const wy = tile.level[i];
+            if (Number.isNaN(wy)) continue;
+
+            const wx = tile.minX + ix * step;
+            const hx = Math.round(((wx + half) / sizeM) * (gridSize - 1));
+            if (hx < 0 || hx >= gridSize) continue;
+            const hi = hRow + hx;
+
+            if (sd <= 0) {
+              // Ensure wet bed strictly sits below final smoothed water surface
+              // (gives margin above validator's 0.3 m interior threshold).
+              const minClear = sd <= wetInteriorSdf ? interiorCutM : Math.max(0.22, lerp(0.22, interiorCutM, clamp(-sd / Math.abs(wetInteriorSdf), 0, 1)));
+              const targetBed = wy - minClear;
+              if (heights[hi] > targetBed) {
+                heights[hi] = targetBed;
+                waterDepth[hi] = Math.max(waterDepth[hi], wy - targetBed);
+                waterSurface[hi] = wy;
+                anyChanged = true;
+              }
+            } else if (!isWet[hi]) {
+              // Dry shoreline tuck: never raise ground inside any wet body
+              const reqY = wy + edgeTuckClearM;
+              if (reqY > dryMinReq[hi]) {
+                dryMinReq[hi] = reqY;
+                touchedDry[hi] = 1;
+                anyDryTouched = true;
+              }
+            }
+          }
+        }
+      }
+
+      // Second quick pass: ensure exact WATER_EDGE_TUCK_M iso-edge crossings on tile grids
+      // sit at or below terrain by gently raising ONLY the dry endpoint of any crossing edge.
+      const checkEdgeTuck = (
+        ax: number, az: number, ad: number, ay: number,
+        bx: number, bz: number, bd: number, by: number,
+      ) => {
+        const inA = ad <= WATER_EDGE_TUCK_M;
+        const inB = bd <= WATER_EDGE_TUCK_M;
+        if (inA === inB) return;
+        if (Number.isNaN(ay) || Number.isNaN(by)) return;
+        const denom = bd - ad;
+        const t = Math.abs(denom) > 1e-6 ? clamp((WATER_EDGE_TUCK_M - ad) / denom, 0, 1) : 0.5;
+        const iy = ay + (by - ay) * t;
+        const idxA = worldToIdx(ax, az);
+        const idxB = worldToIdx(bx, bz);
+        if (idxA < 0 || idxB < 0) return;
+        const hA = heights[idxA];
+        const hB = heights[idxB];
+        const ih = hA + (hB - hA) * t;
+        if (iy > ih - 0.04) {
+          const deficit = iy + 0.08 - ih;
+          if (!inA && !isWet[idxA]) {
+            const w = Math.max(0.15, 1 - t);
+            const req = hA + deficit / w;
+            if (req > dryMinReq[idxA]) {
+              dryMinReq[idxA] = req;
+              touchedDry[idxA] = 1;
+              anyDryTouched = true;
+            }
+          } else if (!inB && !isWet[idxB]) {
+            const w = Math.max(0.15, t);
+            const req = hB + deficit / w;
+            if (req > dryMinReq[idxB]) {
+              dryMinReq[idxB] = req;
+              touchedDry[idxB] = 1;
+              anyDryTouched = true;
+            }
+          }
+        }
+      };
+
+      for (let ti = 0; ti < waterTiles.length; ti++) {
+        const tile = waterTiles[ti];
+        const tn = tile.gridSize;
+        const step = tile.sizeM / Math.max(1, tn - 1);
+        for (let iz = 0; iz < tn - 1; iz++) {
+          const z0 = tile.minZ + iz * step;
+          const z1 = z0 + step;
+          const r0 = iz * tn;
+          const r1 = r0 + tn;
+          for (let ix = 0; ix < tn - 1; ix++) {
+            const i00 = r0 + ix;
+            const i10 = i00 + 1;
+            const i01 = r1 + ix;
+            const i11 = i01 + 1;
+            const d00 = tile.sdf[i00];
+            const d10 = tile.sdf[i10];
+            const d01 = tile.sdf[i01];
+            const d11 = tile.sdf[i11];
+            if (d00 > WATER_EDGE_TUCK_M && d10 > WATER_EDGE_TUCK_M && d01 > WATER_EDGE_TUCK_M && d11 > WATER_EDGE_TUCK_M) continue;
+            if (d00 <= WATER_EDGE_TUCK_M && d10 <= WATER_EDGE_TUCK_M && d01 <= WATER_EDGE_TUCK_M && d11 <= WATER_EDGE_TUCK_M) continue;
+            const x0 = tile.minX + ix * step;
+            const x1 = x0 + step;
+            const y00 = tile.level[i00];
+            const y10 = tile.level[i10];
+            const y01 = tile.level[i01];
+            const y11 = tile.level[i11];
+            checkEdgeTuck(x0, z0, d00, y00, x1, z0, d10, y10);
+            checkEdgeTuck(x0, z0, d00, y00, x0, z1, d01, y01);
+            checkEdgeTuck(x1, z0, d10, y10, x0, z1, d01, y01);
+            checkEdgeTuck(x1, z0, d10, y10, x1, z1, d11, y11);
+            checkEdgeTuck(x0, z1, d01, y01, x1, z1, d11, y11);
+          }
+        }
+      }
+
+      if (anyDryTouched) {
+        for (let i = 0; i < total; i++) {
+          if (touchedDry[i] && dryMinReq[i] > heights[i]) {
+            heights[i] = dryMinReq[i];
+            anyChanged = true;
+          }
+        }
+        // Smooth touched dry bank cells gently without dropping below dryMinReq
+        const rBuf = new Float32Array(total);
+        for (let pass = 0; pass < 2; pass++) {
+          rBuf.set(heights);
+          for (let z = 1; z < gridSize - 1; z++) {
+            const row = z * gridSize;
+            for (let x = 1; x < gridSize - 1; x++) {
+              const i = row + x;
+              if (!touchedDry[i] || isWet[i]) continue;
+              let sum = heights[i] * 2;
+              let wt = 2;
+              if (!isWet[i - 1]) { sum += heights[i - 1]; wt += 1; }
+              if (!isWet[i + 1]) { sum += heights[i + 1]; wt += 1; }
+              if (!isWet[i - gridSize]) { sum += heights[i - gridSize]; wt += 1; }
+              if (!isWet[i + gridSize]) { sum += heights[i + gridSize]; wt += 1; }
+              let nextH = sum / wt;
+              if (dryMinReq[i] > nextH) nextH = dryMinReq[i];
+              rBuf[i] = nextH;
+            }
+          }
+          heights.set(rBuf);
+        }
+      }
+
+      if (anyChanged) {
+        outMin = Infinity;
+        outMax = -Infinity;
+        for (let i = 0; i < total; i++) {
+          const h = heights[i];
+          if (h < outMin) outMin = h;
+          if (h > outMax) outMax = h;
+        }
+      }
+    }
   }
 
   onProgress?.(1.0);

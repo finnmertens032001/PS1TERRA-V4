@@ -15,6 +15,7 @@ export interface TuningCallbacks {
   onChange: () => void;
   onNaturalizeChange?: () => void;
   onForestChange?: () => void;
+  onToggleWaterValidate?: (show: boolean) => { total: number; floatingEdge: number; shallowBed: number; uphill: number } | null;
   onTimeJump: (hour: number) => void;
   onCloudCoverage: (cov: number) => void;
   getTimeHour: () => number;
@@ -31,6 +32,7 @@ export class TuningPanel {
   private readonly timeVal: HTMLElement;
   private readonly cloudSlider: HTMLInputElement;
   private readonly cloudVal: HTMLElement;
+  private readonly waterValEl: HTMLElement;
   private open = false;
 
   constructor(parent: HTMLElement, cfg: AppConfig, state: TuningState, cb: TuningCallbacks) {
@@ -206,6 +208,24 @@ export class TuningPanel {
       }, (v) => `${(v / 1000).toFixed(0)}k`),
     );
 
+    // Water validator debug toggle & violation counter
+    const waterDivider = document.createElement('div');
+    waterDivider.className = 'mt-1 border-t border-[#3f392d] pt-1.5 text-[9px] uppercase tracking-wider text-[#9e9580]';
+    waterDivider.textContent = 'Water Check';
+    list.appendChild(waterDivider);
+
+    this.waterValEl = document.createElement('div');
+    this.waterValEl.className = 'text-right font-mono text-[9px] tabular-nums text-[#9e9580]';
+    this.waterValEl.textContent = '—';
+
+    list.appendChild(
+      makeToggle('Validate Water', false, 'Show red water validation markers', (v) => {
+        const res = cb.onToggleWaterValidate?.(v) ?? null;
+        this.setWaterViolationCounts(res);
+      }),
+    );
+    list.appendChild(this.waterValEl);
+
     this.root.appendChild(list);
 
     const footer = document.createElement('div');
@@ -316,6 +336,23 @@ export class TuningPanel {
     window.setTimeout(() => {
       this.statusEl.textContent = '';
     }, 2000);
+  }
+
+  setWaterViolationCounts(
+    counts: { total: number; floatingEdge: number; shallowBed: number; uphill: number } | null,
+  ): void {
+    if (!counts) {
+      this.waterValEl.className = 'text-right font-mono text-[9px] tabular-nums text-[#9e9580]';
+      this.waterValEl.textContent = 'No generated map';
+      return;
+    }
+    if (counts.total === 0) {
+      this.waterValEl.className = 'text-right font-mono text-[9px] tabular-nums text-[#8ed180]';
+      this.waterValEl.textContent = '0 violations';
+    } else {
+      this.waterValEl.className = 'text-right font-mono text-[9px] tabular-nums text-[#ff6060]';
+      this.waterValEl.textContent = `${counts.total} violations (e:${counts.floatingEdge} b:${counts.shallowBed} u:${counts.uphill})`;
+    }
   }
 
   syncReadouts(): void {

@@ -23,7 +23,8 @@ import type {
   UserRiverEdit,
   Vec2,
 } from './mapTypes';
-import { depthFromWidth, smoothRiverPath } from './riverGeometry';
+import { depthFromWidth, sampleRiverProfile, smoothRiverPath } from './riverGeometry';
+import { MIN_VISIBLE_RIVER_WIDTH_M } from './waterTiles';
 
 const DX8 = new Int8Array([1, 1, 0, -1, -1, -1, 0, 1]);
 const DZ8 = new Int8Array([0, 1, 1, 1, 0, -1, -1, -1]);
@@ -214,13 +215,12 @@ export function computeUserRiverPath(
     }
   }
 
-  // Detect ridge crossing (>18 m above higher endpoint)
+  // Detect ridge crossing (>18 m above higher endpoint; combined with maxCutM below)
   const ridgeCutM = Math.max(0, maxRawAlongPath - highEndElev);
-  const cutsRidge = ridgeCutM > 18;
 
   const widthM = clamp(edit.widthM, 2, 2000);
   const rClass = edit.riverClass ?? (widthM >= 130 ? 'main' : widthM >= 14 ? 'river' : 'stream');
-  const depthM = clamp(edit.depthM || depthFromWidth(widthM, rClass, sliders.riverDepth), 0.25, 28);
+  const depthM = clamp(edit.depthM || depthFromWidth(widthM, rClass, sliders.riverDepth), 0.35, 40);
   const pts: RiverPathPoint[] = [];
 
   for (let i = 0; i < combinedNodes.length; i++) {
@@ -238,7 +238,7 @@ export function computeUserRiverPath(
     pts.push({
       x: wp.x,
       z: wp.z,
-      y: sampleScaled(wp.x, wp.z) - Math.min(depthM * 0.35, 1.8),
+      y: sampleScaled(wp.x, wp.z) - 0.4,
       widthM,
       depthM,
       speed,
@@ -246,7 +246,12 @@ export function computeUserRiverPath(
     });
   }
 
-  const smoothed = smoothRiverPath(pts, 2.5);
+  // 1. Finalize XZ path first (valley-guarded smoothing)
+  const smoothedXz = smoothRiverPath(pts, 2.5, sampleScaled);
+
+  // 2. Sample terrain along final path at center and both banks every <= 8 m (waterY = min - 0.4 m)
+  const profiled = sampleRiverProfile(smoothedXz, sampleScaled, MIN_VISIBLE_RIVER_WIDTH_M, halfInner, 8);
+  const smoothed = profiled.points;
 
   // Merge check against automatic river segments (snap nearby endpoint/crossing water level cleanly)
   let mergedWithAuto = false;
@@ -277,12 +282,10 @@ export function computeUserRiverPath(
     }
   }
 
-  // Enforce strictly downhill monotonic water surface
+  // 3. Enforce strictly non-increasing downstream water surface (no trenching on flat plains)
   for (let i = 1; i < smoothed.length; i++) {
-    const segLen = Math.hypot(smoothed[i].x - smoothed[i - 1].x, smoothed[i].z - smoothed[i - 1].z);
-    const minDrop = Math.max(0.002, segLen * 0.0014);
-    if (smoothed[i].y > smoothed[i - 1].y - minDrop) {
-      smoothed[i].y = smoothed[i - 1].y - minDrop;
+    if (smoothed[i].y > smoothed[i - 1].y) {
+      smoothed[i].y = smoothed[i - 1].y;
     }
   }
 
@@ -290,9 +293,18 @@ export function computeUserRiverPath(
   if (mergedWithAuto && mergeIdx >= 0 && Number.isFinite(mergeWaterY)) {
     smoothed[mergeIdx].y = Math.min(smoothed[mergeIdx].y, mergeWaterY);
     for (let i = mergeIdx + 1; i < smoothed.length; i++) {
-      smoothed[i].y = Math.min(smoothed[i].y, smoothed[i - 1].y - 0.01);
+      smoothed[i].y = Math.min(smoothed[i].y, smoothed[i - 1].y);
     }
   }
+
+  // Compute maximum required cut after non-increasing enforcement
+  let maxCutM = 0;
+  for (let i = 0; i < smoothed.length; i++) {
+    const cut = profiled.rawCenterElev[i] - smoothed[i].y;
+    if (cut > maxCutM) maxCutM = cut;
+  }
+  const maxAllowedCut = Math.max(6, depthM * 2);
+  const cutsRidge = ridgeCutM > 18 || maxCutM > maxAllowedCut;
 
   return {
     river: { id: riverId, riverClass: rClass, points: smoothed, isUser: true, editId: edit.id },
@@ -301,7 +313,8 @@ export function computeUserRiverPath(
       type: 'river',
       swappedEnds,
       cutsRidge,
-      ridgeCutM: Math.round(ridgeCutM),
+      ridgeCutM: Math.round(Math.max(ridgeCutM, maxCutM)),
+      maxCutM: Math.round(maxCutM),
       mergedWithAuto,
     },
   };
@@ -441,10 +454,21 @@ export function computeFillLake(
     }
 
     if (pts.length >= 2) {
+      const sampleScaled = (wx: number, wz: number) =>
+        transformElevWithSliders(sampleAnalysisElev(analysis, wx, wz), minElev, maxElev, sliders);
+      const outSmooth = smoothRiverPath(pts, 2.5, sampleScaled);
+      const outProf = sampleRiverProfile(outSmooth, sampleScaled, MIN_VISIBLE_RIVER_WIDTH_M, Infinity, 8);
+      const outPts = outProf.points;
+      if (outPts.length > 0) {
+        outPts[0].y = Math.min(outPts[0].y, levelScaled);
+        for (let i = 1; i < outPts.length; i++) {
+          if (outPts[i].y > outPts[i - 1].y) outPts[i].y = outPts[i - 1].y;
+        }
+      }
       outflow = {
         id: riverId,
         riverClass: widthM >= 130 ? 'main' : widthM >= 14 ? 'river' : 'stream',
-        points: smoothRiverPath(pts, 2.5),
+        points: outPts,
         isUser: true,
         editId: edit.id,
       };
@@ -522,14 +546,27 @@ export function computePondLake(
   }
   if (outline.length < 3) return { lake: null, meta: { id: edit.id, type: 'pond' } };
 
-  // Sample rim elevations around the outline and use lower-median so rim levels cleanly
-  const samples: number[] = [];
-  for (const p of outline) {
-    const h = sampleHeightfieldWorld(origHeights, origGridSize, innerSizeM, p.x, p.z);
-    samples.push(transformElevWithSliders(h, minElev, maxElev, sliders));
+  // Sample ENTIRE perimeter rim every <= 8 m so a lake level can NEVER exceed its lowest rim
+  let lowestRim = Infinity;
+  for (let i = 0; i < outline.length; i++) {
+    const a = outline[i];
+    const b = outline[(i + 1) % outline.length];
+    const segLen = Math.hypot(b.x - a.x, b.z - a.z);
+    const steps = Math.max(1, Math.ceil(segLen / 8));
+    for (let s = 0; s < steps; s++) {
+      const t = s / steps;
+      const wx = lerp(a.x, b.x, t);
+      const wz = lerp(a.z, b.z, t);
+      const h = transformElevWithSliders(
+        sampleHeightfieldWorld(origHeights, origGridSize, innerSizeM, wx, wz),
+        minElev,
+        maxElev,
+        sliders,
+      );
+      if (h < lowestRim) lowestRim = h;
+    }
   }
-  samples.sort((a, b) => a - b);
-  const levelM = samples[Math.floor(samples.length * 0.35)] ?? minElev;
+  const levelM = (Number.isFinite(lowestRim) ? lowestRim : minElev) - 0.4;
 
   return {
     lake: {
@@ -547,38 +584,35 @@ export function computePondLake(
 }
 
 /**
- * Applies all ComputedLakeMesh basins (Fill Lakes + Drawn Ponds/Lakes) onto the target
- * heightfield grid: levels pond rims smoothly, carves natural beds deepening from shore,
- * populates waterSurface, and feeds shoreline distances for the shared beach/bank classifier.
+ * Pass A for lakes & ponds: marks ALL wet lake/pond cells in `isWet`, writes waterSurface,
+ * and carves real beds deepening with distance from shore (bigger lakes get deeper).
+ * Always creates a bed even when erosion is 0.
  */
-export function applyLakesToGrid(
+export function markAndCarveLakeBeds(
   lakes: ReadonlyArray<ComputedLakeMesh>,
   editsById: Map<string, UserPondEdit | UserFillLakeEdit>,
   heights: Float32Array,
   waterDepth: Float32Array,
   waterSurface: Float32Array,
   waterSpeed: Float32Array,
-  bankDistBest: Float32Array,
-  bankMaxWidth: Float32Array,
-  bankRefSpeed: Float32Array,
+  isWet: Uint8Array,
   gridSize: number,
   sizeM: number,
   spacingM: number,
-  beachMult: number,
 ): void {
   const half = sizeM * 0.5;
-  const smoothstep = (e0: number, e1: number, x: number) => {
-    const t = clamp((x - e0) / Math.max(1e-6, e1 - e0), 0, 1);
-    return t * t * (3 - 2 * t);
-  };
+  const interiorShoreM = Math.max(spacingM * 0.95, 3.8);
 
   for (const lake of lakes) {
     const edit = editsById.get(lake.editId);
     const levelM = lake.levelM;
-    const bPad = Math.max(spacingM * 1.3, 10.5 * beachMult);
 
     if (lake.type === 'fillLake' && lake.mask && lake.maskBounds) {
       const mb = lake.maskBounds;
+      const lakeCells: number[] = [];
+      let wetCount = 0;
+
+      // Mark flooded cells
       for (let z = 0; z < gridSize; z++) {
         const wz = -half + (z / (gridSize - 1)) * sizeM;
         const mz = clamp(Math.round(((wz - mb.minZ) / mb.sizeM) * (mb.gridSize - 1)), 0, mb.gridSize - 1);
@@ -587,18 +621,185 @@ export function applyLakesToGrid(
           const wx = -half + (x / (gridSize - 1)) * sizeM;
           const mx = clamp(Math.round(((wx - mb.minX) / mb.sizeM) * (mb.gridSize - 1)), 0, mb.gridSize - 1);
           const idx = row + x;
-          const isFlood = lake.mask[mz * mb.gridSize + mx] === 1;
-          if (isFlood && heights[idx] <= levelM + 1.5) {
-            if (heights[idx] >= levelM - 0.6) {
-              const target = levelM - 0.65;
-              waterDepth[idx] = Math.max(waterDepth[idx], heights[idx] - target);
-              heights[idx] = target;
+          if (lake.mask[mz * mb.gridSize + mx] === 1) {
+            lakeCells.push(idx);
+            wetCount++;
+          }
+        }
+      }
+      if (wetCount === 0) continue;
+
+      // Estimate approximate lake radius so bigger lakes get deeper
+      const approxRadiusM = Math.sqrt((wetCount * spacingM * spacingM) / Math.PI);
+      const maxLakeDepth = clamp(1.2 + Math.pow(approxRadiusM, 0.52) * 0.45, 0.8, 20.0);
+
+      // Compute approximate BFS distance from shoreline inside flooded cells
+      const inLake = new Uint8Array(gridSize * gridSize);
+      const distCells = new Int32Array(gridSize * gridSize).fill(-1);
+      for (let i = 0; i < lakeCells.length; i++) inLake[lakeCells[i]] = 1;
+      const q = new Int32Array(lakeCells.length);
+      let head = 0;
+      let tail = 0;
+      for (let i = 0; i < lakeCells.length; i++) {
+        const idx = lakeCells[i];
+        const x = idx % gridSize;
+        const z = (idx / gridSize) | 0;
+        const edge =
+          x === 0 || x === gridSize - 1 || z === 0 || z === gridSize - 1 ||
+          !inLake[idx - 1] || !inLake[idx + 1] || !inLake[idx - gridSize] || !inLake[idx + gridSize];
+        if (edge) {
+          distCells[idx] = 0;
+          q[tail++] = idx;
+        }
+      }
+      while (head < tail) {
+        const u = q[head++];
+        const ux = u % gridSize;
+        const uz = (u / gridSize) | 0;
+        const nd = distCells[u] + 1;
+        const push = (v: number) => {
+          if (inLake[v] && distCells[v] === -1) {
+            distCells[v] = nd;
+            q[tail++] = v;
+          }
+        };
+        if (ux > 0) push(u - 1);
+        if (ux + 1 < gridSize) push(u + 1);
+        if (uz > 0) push(u - gridSize);
+        if (uz + 1 < gridSize) push(u + gridSize);
+      }
+
+      for (let i = 0; i < lakeCells.length; i++) {
+        const idx = lakeCells[i];
+        const shoreDistM = Math.max(0, distCells[idx]) * spacingM;
+        const normD = clamp(shoreDistM / Math.max(8, approxRadiusM * 0.65), 0, 1);
+        const minInterior = shoreDistM >= interiorShoreM ? 0.38 : 0.18;
+        const targetDepth = Math.max(minInterior, maxLakeDepth * Math.pow(normD, 0.72));
+        const bedCapY = levelM - targetDepth;
+        if (heights[idx] > bedCapY) {
+          waterDepth[idx] = Math.max(waterDepth[idx], heights[idx] - bedCapY);
+          heights[idx] = bedCapY;
+        } else {
+          waterDepth[idx] = Math.max(waterDepth[idx], levelM - heights[idx]);
+        }
+        isWet[idx] = 1;
+        if (Number.isNaN(waterSurface[idx]) || levelM < waterSurface[idx]) {
+          waterSurface[idx] = levelM;
+          waterSpeed[idx] = 0.22;
+        }
+      }
+      continue;
+    }
+
+    if (lake.type === 'pond' && edit && edit.type === 'pond') {
+      const outline = lake.outline;
+      let minX = Infinity; let maxX = -Infinity; let minZ = Infinity; let maxZ = -Infinity;
+      for (const p of outline) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.z < minZ) minZ = p.z;
+        if (p.z > maxZ) maxZ = p.z;
+      }
+      const spanR = Math.max(12, Math.hypot(maxX - minX, maxZ - minZ) * 0.42);
+      const refR = edit.mode === 'circle' ? edit.radiusM : spanR * 0.5;
+      // Bigger ponds deepen automatically; user depth still respected
+      const targetMaxDepth = clamp(Math.max(edit.depthM, 0.5 + Math.pow(refR, 0.48) * 0.45), 0.5, 20.0);
+
+      const ix0 = Math.max(0, Math.floor(((minX - spacingM + half) / sizeM) * (gridSize - 1)));
+      const ix1 = Math.min(gridSize - 1, Math.ceil(((maxX + spacingM + half) / sizeM) * (gridSize - 1)));
+      const iz0 = Math.max(0, Math.floor(((minZ - spacingM + half) / sizeM) * (gridSize - 1)));
+      const iz1 = Math.min(gridSize - 1, Math.ceil(((maxZ + spacingM + half) / sizeM) * (gridSize - 1)));
+
+      for (let iz = iz0; iz <= iz1; iz++) {
+        const wz = -half + (iz / (gridSize - 1)) * sizeM;
+        const row = iz * gridSize;
+        for (let ix = ix0; ix <= ix1; ix++) {
+          const wx = -half + (ix / (gridSize - 1)) * sizeM;
+          const idx = row + ix;
+          const inside = pointInPolygon(wx, wz, outline);
+          if (!inside) continue;
+
+          const edgeDist = distToPolygonEdge(wx, wz, outline);
+          const normD = clamp(edgeDist / Math.max(8, refR), 0, 1);
+          const minInterior = edgeDist >= interiorShoreM ? 0.38 : 0.18;
+          const carveD = Math.max(minInterior, targetMaxDepth * Math.pow(normD, 0.72));
+          const target = levelM - carveD;
+          if (heights[idx] > target) {
+            waterDepth[idx] = Math.max(waterDepth[idx], heights[idx] - target);
+            heights[idx] = target;
+          } else {
+            waterDepth[idx] = Math.max(waterDepth[idx], levelM - heights[idx]);
+          }
+          isWet[idx] = 1;
+          if (Number.isNaN(waterSurface[idx]) || levelM < waterSurface[idx]) {
+            waterSurface[idx] = levelM;
+            waterSpeed[idx] = 0.18;
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Pass B for lakes & ponds: shapes dry banks ONLY (`isWet[idx] === 0`).
+ * Raises or lowers banks to sit >= 0.35 m above water with a smooth natural slope.
+ * Never raises ground inside another river, lake, pond, or sea.
+ */
+export function shapeLakeBanks(
+  lakes: ReadonlyArray<ComputedLakeMesh>,
+  editsById: Map<string, UserPondEdit | UserFillLakeEdit>,
+  heights: Float32Array,
+  isWet: Uint8Array,
+  bankRaiseY: Float32Array,
+  bankDistBest: Float32Array,
+  bankMaxWidth: Float32Array,
+  bankRefSpeed: Float32Array,
+  gridSize: number,
+  sizeM: number,
+  spacingM: number,
+  beachMult: number,
+  drySmoothMask?: Uint8Array,
+): void {
+  const half = sizeM * 0.5;
+  const smoothstep = (e0: number, e1: number, x: number) => {
+    const t = clamp((x - e0) / Math.max(1e-6, e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const coreRimM = Math.max(spacingM * 1.5, 6.0);
+  const edgeClearM = 0.34;
+
+  for (const lake of lakes) {
+    const edit = editsById.get(lake.editId);
+    const levelM = lake.levelM;
+    const bPad = Math.max(spacingM * 1.3, 10.5 * beachMult);
+
+    if (lake.type === 'fillLake' && lake.mask && lake.maskBounds) {
+      const mb = lake.maskBounds;
+      const outPt = lake.overflowPoint;
+      for (let z = 0; z < gridSize; z++) {
+        const wz = -half + (z / (gridSize - 1)) * sizeM;
+        const mz = clamp(Math.round(((wz - mb.minZ) / mb.sizeM) * (mb.gridSize - 1)), 0, mb.gridSize - 1);
+        const row = z * gridSize;
+        for (let x = 0; x < gridSize; x++) {
+          const idx = row + x;
+          if (isWet[idx]) continue;
+          const wx = -half + (x / (gridSize - 1)) * sizeM;
+          const mx = clamp(Math.round(((wx - mb.minX) / mb.sizeM) * (mb.gridSize - 1)), 0, mb.gridSize - 1);
+          const nearFlood =
+            (mx > 0 && lake.mask[mz * mb.gridSize + (mx - 1)] === 1) ||
+            (mx + 1 < mb.gridSize && lake.mask[mz * mb.gridSize + (mx + 1)] === 1) ||
+            (mz > 0 && lake.mask[(mz - 1) * mb.gridSize + mx] === 1) ||
+            (mz + 1 < mb.gridSize && lake.mask[(mz + 1) * mb.gridSize + mx] === 1);
+          if (nearFlood) {
+            const isOutflowNotch = outPt !== undefined && Math.hypot(wx - outPt.x, wz - outPt.z) <= spacingM * 4;
+            if (!isOutflowNotch) {
+              const reqY = levelM + edgeClearM;
+              if (reqY > bankRaiseY[idx]) bankRaiseY[idx] = reqY;
             }
-            if (Number.isNaN(waterSurface[idx]) || levelM > waterSurface[idx]) {
-              waterSurface[idx] = levelM;
-              waterSpeed[idx] = 0.22; // calm filled lake
-            }
-          } else if (beachMult > 0.02 && Math.abs(heights[idx] - levelM) <= bPad * 0.45) {
+            if (drySmoothMask) drySmoothMask[idx] = 1;
+          }
+          if (beachMult > 0.02 && Math.abs(heights[idx] - levelM) <= bPad * 0.45) {
             const dh = Math.abs(heights[idx] - levelM);
             if (dh < bankDistBest[idx]) {
               bankDistBest[idx] = dh * 1.6;
@@ -621,7 +822,7 @@ export function applyLakesToGrid(
         if (p.z > maxZ) maxZ = p.z;
       }
       const spanR = Math.max(12, Math.hypot(maxX - minX, maxZ - minZ) * 0.42);
-      const rimWidthM = Math.max(12, spanR * 0.35);
+      const rimWidthM = Math.max(18, spanR * 0.48);
       const pad = rimWidthM + bPad;
       const ix0 = Math.max(0, Math.floor(((minX - pad + half) / sizeM) * (gridSize - 1)));
       const ix1 = Math.min(gridSize - 1, Math.ceil(((maxX + pad + half) / sizeM) * (gridSize - 1)));
@@ -632,41 +833,59 @@ export function applyLakesToGrid(
         const wz = -half + (iz / (gridSize - 1)) * sizeM;
         const row = iz * gridSize;
         for (let ix = ix0; ix <= ix1; ix++) {
-          const wx = -half + (ix / (gridSize - 1)) * sizeM;
           const idx = row + ix;
-          const inside =
-            edit.mode === 'circle'
-              ? Math.hypot(wx - edit.center.x, wz - edit.center.z) <= edit.radiusM
-              : pointInPolygon(wx, wz, outline);
-          const edgeDist =
-            edit.mode === 'circle'
-              ? Math.abs(Math.hypot(wx - edit.center.x, wz - edit.center.z) - edit.radiusM)
-              : distToPolygonEdge(wx, wz, outline);
+          if (isWet[idx]) continue; // Never raise/shape inside any water body!
+          const wx = -half + (ix / (gridSize - 1)) * sizeM;
+          const edgeDist = distToPolygonEdge(wx, wz, outline);
+          if (edgeDist > rimWidthM) continue;
 
-          if (inside) {
-            // Smooth natural bed deepening away from shore
-            const normD = clamp(edgeDist / Math.max(8, edit.mode === 'circle' ? edit.radiusM : spanR * 0.5), 0, 1);
-            const carveD = Math.max(0.25, edit.depthM * Math.pow(normD, 0.72));
-            const target = levelM - carveD;
-            waterDepth[idx] = Math.max(waterDepth[idx], Math.max(0, heights[idx] - target));
-            heights[idx] = target;
-            if (Number.isNaN(waterSurface[idx]) || levelM > waterSurface[idx]) {
-              waterSurface[idx] = levelM;
-              waterSpeed[idx] = 0.18; // calm pond/lake
-            }
-          } else if (edgeDist <= rimWidthM) {
-            // Level the rim smoothly so water sits naturally inside terrain
+          if (drySmoothMask) drySmoothMask[idx] = 1;
+
+          if (edgeDist <= coreRimM) {
+            const reqY = levelM + edgeClearM;
+            if (reqY > bankRaiseY[idx]) bankRaiseY[idx] = reqY;
+          }
+          // Smoothly lower overly steep rim down toward natural lake bank (no artificial raised berm)
+          if (heights[idx] > levelM + edgeClearM) {
             const t = smoothstep(0, rimWidthM, edgeDist);
-            const rimY = lerp(levelM + 0.35, heights[idx], t);
-            heights[idx] = rimY;
-            if (beachMult > 0.02 && edgeDist <= bPad && edgeDist < bankDistBest[idx]) {
-              bankDistBest[idx] = edgeDist;
-              bankMaxWidth[idx] = bPad;
-              bankRefSpeed[idx] = 0.2;
-            }
+            const lowered = lerp(levelM + edgeClearM, heights[idx], t);
+            heights[idx] = Math.max(lowered, bankRaiseY[idx] > -Infinity ? bankRaiseY[idx] : lowered);
+          }
+
+          if (beachMult > 0.02 && edgeDist <= bPad && edgeDist < bankDistBest[idx]) {
+            bankDistBest[idx] = edgeDist;
+            bankMaxWidth[idx] = bPad;
+            bankRefSpeed[idx] = 0.2;
           }
         }
       }
     }
+  }
+}
+
+/**
+ * Convenience wrapper running both Pass A (beds) and Pass B (dry banks) for lakes & ponds.
+ */
+export function applyLakesToGrid(
+  lakes: ReadonlyArray<ComputedLakeMesh>,
+  editsById: Map<string, UserPondEdit | UserFillLakeEdit>,
+  heights: Float32Array,
+  waterDepth: Float32Array,
+  waterSurface: Float32Array,
+  waterSpeed: Float32Array,
+  bankDistBest: Float32Array,
+  bankMaxWidth: Float32Array,
+  bankRefSpeed: Float32Array,
+  gridSize: number,
+  sizeM: number,
+  spacingM: number,
+  beachMult: number,
+): void {
+  const isWet = new Uint8Array(gridSize * gridSize);
+  const bankRaiseY = new Float32Array(gridSize * gridSize).fill(-Infinity);
+  markAndCarveLakeBeds(lakes, editsById, heights, waterDepth, waterSurface, waterSpeed, isWet, gridSize, sizeM, spacingM);
+  shapeLakeBanks(lakes, editsById, heights, isWet, bankRaiseY, bankDistBest, bankMaxWidth, bankRefSpeed, gridSize, sizeM, spacingM, beachMult);
+  for (let i = 0; i < heights.length; i++) {
+    if (!isWet[i] && bankRaiseY[i] > heights[i]) heights[i] = bankRaiseY[i];
   }
 }
